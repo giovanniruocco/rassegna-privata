@@ -79,20 +79,110 @@ def clean_html(raw: str | None) -> str:
     return text
 
 
-def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_chars: int) -> list[str]:
-    cleaned_body = re.sub(
-        r"<(script|style|noscript|nav|header|footer|aside|form|figure|figcaption|svg|iframe|button)[^>]*>.*?</\1>",
-        " ",
-        fragment,
-        flags=re.IGNORECASE | re.DOTALL,
+from html.parser import HTMLParser
+
+
+class _ParagraphHTMLParser(HTMLParser):
+    """HTML5-compliant <p> extractor that handles optional unclosed </p> tags and skips ads/nav/related blocks."""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "nav", "header", "footer", "aside", "form", "figure", "figcaption", "svg", "iframe", "button"}
+    _SKIP_CLASS_RE = re.compile(
+        r"\b(ad|ads|advert|zox-post-ad|related|sidebar|newsletter|subscribe|cookie|consent|modal|comments?|social|share|author-bio|trending|widget|promo)\b",
+        re.IGNORECASE,
     )
+    _BLOCK_CLOSE_P = {"p", "div", "section", "article", "main", "aside", "footer", "header", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.paragraphs: list[tuple[str, int]] = []  # (text, link_char_count)
+        self._skip_stack: list[str] = []
+        self._in_p = False
+        self._in_a = False
+        self._buf: list[str] = []
+        self._link_chars = 0
+
+    def _flush_p(self) -> None:
+        if not self._in_p:
+            return
+        raw = "".join(self._buf)
+        txt = re.sub(r"\s+", " ", raw).strip()
+        if txt:
+            self.paragraphs.append((txt, self._link_chars))
+        self._in_p = False
+        self._in_a = False
+        self._buf = []
+        self._link_chars = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = dict(attrs)
+        cls_id = f"{attr_map.get('class') or ''} {attr_map.get('id') or ''}"
+
+        if self._skip_stack:
+            if t in self._SKIP_TAGS or t in ("div", "section", "ul", "ol"):
+                self._skip_stack.append(t)
+            return
+
+        if t in self._SKIP_TAGS or (t in ("div", "section", "ul", "ol") and self._SKIP_CLASS_RE.search(cls_id)):
+            self._flush_p()
+            self._skip_stack.append(t)
+            return
+
+        if self._in_p and t in self._BLOCK_CLOSE_P:
+            self._flush_p()
+
+        if t == "p":
+            self._in_p = True
+            self._in_a = False
+            self._buf = []
+            self._link_chars = 0
+        elif self._in_p and t == "a":
+            self._in_a = True
+        elif self._in_p and t == "br":
+            self._buf.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._skip_stack:
+            if t in self._skip_stack:
+                while self._skip_stack:
+                    popped = self._skip_stack.pop()
+                    if popped == t:
+                        break
+            return
+        if t == "a":
+            self._in_a = False
+        elif t == "p":
+            self._flush_p()
+        elif self._in_p and t in ("div", "section", "article", "main"):
+            self._flush_p()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_stack or not self._in_p:
+            return
+        self._buf.append(data)
+        if self._in_a:
+            self._link_chars += len(data.strip())
+
+    def close(self) -> None:
+        self._flush_p()
+        super().close()
+
+
+def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_chars: int) -> list[str]:
+    parser = _ParagraphHTMLParser()
+    try:
+        parser.feed(fragment)
+        parser.close()
+    except Exception:
+        return []
+
     paras: list[str] = []
     seen_prefixes: set[str] = set()
     total_chars = 0
 
-    for m in re.finditer(r"<p\b[^>]*>(.*?)</p>", cleaned_body, flags=re.IGNORECASE | re.DOTALL):
-        inner = m.group(1)
-        txt = clean_html(inner)
+    for raw_txt, link_chars in parser.paragraphs:
+        txt = clean_html(raw_txt)
         if len(txt) < 55 or len(txt) > 950:
             continue
         if _BOILERPLATE_RE.search(txt):
@@ -101,9 +191,7 @@ def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_c
             continue
         if len(txt.split()) < 10:
             continue
-        # Reject paragraphs that are just a linked headline ("Related / More news" cards).
-        link_text_len = sum(len(clean_html(a)) for a in re.findall(r"<a\b[^>]*>(.*?)</a>", inner, flags=re.IGNORECASE | re.DOTALL))
-        if link_text_len > len(txt) * 0.65:
+        if link_chars > len(txt) * 0.65:
             continue
         pref = txt[:55].lower()
         if pref in seen_prefixes:
@@ -116,39 +204,67 @@ def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_c
     return paras
 
 
-def extract_paragraphs_from_html(raw_html: str | None, max_paragraphs: int = 12, max_total_chars: int = 4200) -> list[str]:
+def extract_paragraphs_from_html(
+    raw_html: str | None,
+    max_paragraphs: int = 12,
+    max_total_chars: int = 4200,
+    title_hint: str | None = None,
+) -> list[str]:
     """Extract clean, ordered article paragraphs from RSS content or full HTML."""
     if not raw_html:
         return []
     unescaped = html.unescape(raw_html)
 
     candidates: list[str] = []
-    # 1. Explicit ANSA/news rich-text start marker (sliced safely without stopping at nested </div>).
+    # 1. Explicit ANSA/news rich-text start marker.
     ansa_pos = re.search(r'class="[^"]*(?:post-single-text|news-txt)[^"]*"', unescaped, re.IGNORECASE)
     if ansa_pos:
         candidates.append(unescaped[ansa_pos.start() : ansa_pos.start() + 18000])
 
-    # 2. Largest <article> block (avoids tiny sidebar teaser <article> cards).
+    # 2. Explicit WordPress / SecurityWeek single-post body container (stops before infinite-scroll/sidebar).
+    wp_pos = re.search(r'class="[^"]*(?:zox-post-body\b|entry-content\b|article-content\b|post-content\b)[^"]*"', unescaped, re.IGNORECASE)
+    if wp_pos:
+        slice_txt = unescaped[wp_pos.start() : wp_pos.start() + 16000]
+        # Stop before related/author/comments markers if present inside the slice.
+        stop_m = re.search(r'class="[^"]*(?:zox-post-tags|zox-author-box|zox-related|related-posts|post-tags|comments-area)[^"]*"', slice_txt, re.IGNORECASE)
+        if stop_m and stop_m.start() > 250:
+            slice_txt = slice_txt[: stop_m.start()]
+        candidates.append(slice_txt)
+
+    # 3. <article> block matching title_hint (or first substantial <article>).
     article_blocks = re.findall(r"<article\b[^>]*>(.*?)</article>", unescaped, flags=re.IGNORECASE | re.DOTALL)
     if article_blocks:
-        longest_article = max(article_blocks, key=len)
-        if len(longest_article) > 500:
-            candidates.append(longest_article)
+        matched_article = None
+        if title_hint:
+            hint_tokens = [w for w in re.findall(r"[a-zA-Z0-9À-ÿ]{4,}", title_hint.lower())][:5]
+            for blk in article_blocks:
+                if len(blk) < 500:
+                    continue
+                low_blk = blk[:1500].lower()
+                if hint_tokens and sum(1 for t in hint_tokens if t in low_blk) >= min(2, len(hint_tokens)):
+                    matched_article = blk
+                    break
+        if matched_article:
+            candidates.append(matched_article)
+        else:
+            first_substantial = next((b for b in article_blocks if len(b) > 700), None)
+            if first_substantial:
+                candidates.append(first_substantial)
 
-    # 3. Largest <main> block.
+    # 4. Largest <main> block.
     main_blocks = re.findall(r"<main\b[^>]*>(.*?)</main>", unescaped, flags=re.IGNORECASE | re.DOTALL)
     if main_blocks:
         longest_main = max(main_blocks, key=len)
         if len(longest_main) > 500:
             candidates.append(longest_main)
 
-    # 4. Full document fallback.
+    # 5. Full document fallback.
     candidates.append(unescaped)
 
     best: list[str] = []
     for frag in candidates:
         paras = _extract_paras_from_fragment(frag, max_paragraphs, max_total_chars)
-        if len(paras) >= 4:
+        if len(paras) >= 3:
             return paras
         if len(paras) > len(best):
             best = paras
@@ -610,7 +726,12 @@ def enrich_direct_article_page(item: dict[str, Any]) -> None:
             item["ot"] = ot
 
     if needs_depth:
-        page_paras = extract_paragraphs_from_html(raw_html, max_paragraphs=10, max_total_chars=3800)
+        page_paras = extract_paragraphs_from_html(
+            raw_html,
+            max_paragraphs=10,
+            max_total_chars=3800,
+            title_hint=item.get("title"),
+        )
         if page_paras and sum(len(p) for p in page_paras) > existing_len:
             item["paragraphs"] = page_paras
             # Also upgrade description if the RSS snippet was truncated with [...] or short.
