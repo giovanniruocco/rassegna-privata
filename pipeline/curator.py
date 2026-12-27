@@ -1,12 +1,15 @@
-"""News curation, deduplication, importance ranking, Italian translation, and optional Gemini refinement."""
+"""News curation, deduplication, importance ranking, batched Italian translation, and rich reader details."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +34,7 @@ from .feeds import (
 )
 
 logger = logging.getLogger("rassegna.curator")
+_TRANSLATE_LOCK = threading.Lock()
 
 _REJECT_SPONSORED = re.compile(
     r"("
@@ -289,7 +293,7 @@ def _looks_english(text: str) -> bool:
     return hits >= 3 and hits > it_hits * 2
 
 
-def _split_for_translate(text: str, max_len: int = 900) -> list[str]:
+def _split_for_translate(text: str, max_len: int = 850) -> list[str]:
     if len(text) <= max_len:
         return [text]
     sentences = re.split(r"(?<=[.!?])\s+", text)
@@ -305,17 +309,6 @@ def _split_for_translate(text: str, max_len: int = 900) -> list[str]:
     if cur:
         chunks.append(cur)
     return chunks
-
-
-_TRANSLATE_LOCK = None
-
-
-def _get_translate_lock():
-    global _TRANSLATE_LOCK
-    if _TRANSLATE_LOCK is None:
-        import threading
-        _TRANSLATE_LOCK = threading.Lock()
-    return _TRANSLATE_LOCK
 
 
 def _translate_chunk_clients5(chunk: str) -> str | None:
@@ -355,9 +348,30 @@ def _translate_chunk_mymemory(chunk: str) -> str | None:
     return None
 
 
-def translate_to_italian(text: str, source_lang: str, store: EncryptedStateStore) -> str:
-    import time
+def _mask_technical_tokens(text: str) -> tuple[str, list[str]]:
+    tokens: list[str] = []
 
+    def _mask(match: re.Match[str]) -> str:
+        idx = len(tokens)
+        tokens.append(match.group(0))
+        return f"__TOK{idx}__"
+
+    masked = re.sub(
+        r"\b(?:CVE-\d{4}-\d{4,7}|ICSA-\d{2}-\d{3}-\d{2}|ICSMA-\d{2}-\d{3}-\d{2}|CVSS|CISA KEV|Game Pass|Xbox Wire|Quick Resume|ScyllaDB|CatDV|BOD 26-04)\b",
+        _mask,
+        text,
+    )
+    return masked, tokens
+
+
+def _unmask_technical_tokens(text: str, tokens: list[str]) -> str:
+    out = text
+    for idx, tok in enumerate(tokens):
+        out = re.sub(rf"__\s*TOK\s*{idx}\s*__", tok, out, flags=re.IGNORECASE)
+    return re.sub(r"\s+([,.;:!?])", r"\1", out).strip()
+
+
+def translate_to_italian(text: str, source_lang: str, store: EncryptedStateStore) -> str:
     clean = (text or "").strip()
     if not clean:
         return ""
@@ -369,23 +383,11 @@ def translate_to_italian(text: str, source_lang: str, store: EncryptedStateStore
     if cached:
         return cached
 
-    protected_tokens: list[str] = []
-
-    def _mask(match: re.Match[str]) -> str:
-        idx = len(protected_tokens)
-        protected_tokens.append(match.group(0))
-        return f"__TOK{idx}__"
-
-    masked = re.sub(
-        r"\b(?:CVE-\d{4}-\d{4,7}|ICSA-\d{2}-\d{3}-\d{2}|ICSMA-\d{2}-\d{3}-\d{2}|CVSS|CISA KEV|Game Pass|Xbox Wire|Quick Resume|ScyllaDB|CatDV)\b",
-        _mask,
-        clean,
-    )
-
+    masked, tokens = _mask_technical_tokens(clean)
     try:
-        chunks = _split_for_translate(masked, max_len=800)
+        chunks = _split_for_translate(masked, max_len=850)
         out_chunks: list[str] = []
-        with _get_translate_lock():
+        with _TRANSLATE_LOCK:
             for chunk in chunks:
                 seg = None
                 for fn in (_translate_chunk_clients5, _translate_chunk_gtx, _translate_chunk_mymemory):
@@ -398,11 +400,8 @@ def translate_to_italian(text: str, source_lang: str, store: EncryptedStateStore
                 if not seg:
                     raise RuntimeError("All translation endpoints failed")
                 out_chunks.append(seg)
-                time.sleep(0.22)
-        translated = " ".join(c for c in out_chunks if c).strip()
-        for idx, tok in enumerate(protected_tokens):
-            translated = re.sub(rf"__\s*TOK\s*{idx}\s*__", tok, translated, flags=re.IGNORECASE)
-        translated = re.sub(r"\s+([,.;:!?])", r"\1", translated).strip()
+                time.sleep(0.16)
+        translated = _unmask_technical_tokens(" ".join(c for c in out_chunks if c), tokens)
         if translated:
             store.save_translation(key, translated)
             return translated
@@ -410,6 +409,99 @@ def translate_to_italian(text: str, source_lang: str, store: EncryptedStateStore
         logger.warning("Translation fallback to original text: %s", exc)
 
     return clean
+
+
+def translate_paragraphs_to_italian(
+    paragraphs: list[str], source_lang: str, store: EncryptedStateStore
+) -> list[str]:
+    """Translate multiple paragraphs efficiently using cache + batched requests."""
+    if not paragraphs:
+        return []
+    result: list[str | None] = [None] * len(paragraphs)
+    pending_indices: list[int] = []
+
+    for i, raw in enumerate(paragraphs):
+        clean = (raw or "").strip()
+        if not clean:
+            result[i] = ""
+            continue
+        if source_lang == "it" and not _looks_english(clean):
+            result[i] = clean
+            continue
+        key = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        cached = store.get_translation(key)
+        if cached:
+            result[i] = cached
+        else:
+            pending_indices.append(i)
+
+    # Group pending paragraphs into ~1000-char batches using a delimiter preserved by Google Translate.
+    batches: list[list[int]] = []
+    cur_batch: list[int] = []
+    cur_len = 0
+    for idx in pending_indices:
+        p_len = len(paragraphs[idx])
+        if cur_batch and cur_len + p_len + 10 > 1000:
+            batches.append(cur_batch)
+            cur_batch = [idx]
+            cur_len = p_len
+        else:
+            cur_batch.append(idx)
+            cur_len += p_len + 10
+    if cur_batch:
+        batches.append(cur_batch)
+
+    sep = "\n\n[[P]]\n\n"
+    for batch in batches:
+        if len(batch) == 1:
+            idx = batch[0]
+            result[idx] = translate_to_italian(paragraphs[idx], source_lang, store)
+            continue
+
+        joined = sep.join(paragraphs[i].strip() for i in batch)
+        masked, tokens = _mask_technical_tokens(joined)
+        translated_batch = None
+        with _TRANSLATE_LOCK:
+            for fn in (_translate_chunk_clients5, _translate_chunk_gtx):
+                try:
+                    translated_batch = fn(masked)
+                    if translated_batch:
+                        break
+                except Exception:
+                    continue
+            time.sleep(0.18)
+
+        if translated_batch:
+            parts = [p.strip() for p in re.split(r"\[\[\s*P\s*\]\]", translated_batch)]
+            if len(parts) == len(batch):
+                for idx, part in zip(batch, parts):
+                    clean_t = _unmask_technical_tokens(part, tokens)
+                    key = hashlib.sha256(paragraphs[idx].strip().encode("utf-8")).hexdigest()
+                    store.save_translation(key, clean_t)
+                    result[idx] = clean_t
+                continue
+
+        # Fallback individually if batch delimiter shifted.
+        for idx in batch:
+            result[idx] = translate_to_italian(paragraphs[idx], source_lang, store)
+
+    return [p for p in result if p]
+
+
+def describe_cvss_vector_it(vector: str | None) -> str | None:
+    """Translate an official CVSS v3.x vector string into crisp plain Italian without guessing."""
+    if not vector or "AV:" not in vector:
+        return None
+    parts = dict(kv.split(":", 1) for kv in vector.split("/") if ":" in kv)
+    labels: list[str] = []
+    av = {"N": "Sfruttabile da rete", "A": "Rete adiacente", "L": "Accesso locale", "P": "Accesso fisico"}.get(parts.get("AV"))
+    ac = {"L": "Complessità bassa", "H": "Complessità alta"}.get(parts.get("AC"))
+    pr = {"N": "Nessuna autenticazione richiesta", "L": "Privilegi bassi richiesti", "H": "Privilegi alti richiesti"}.get(parts.get("PR"))
+    ui = {"N": "Nessuna interazione utente", "R": "Interazione utente richiesta"}.get(parts.get("UI"))
+    for x in (av, ac, pr, ui):
+        if x:
+            labels.append(x)
+    return " · ".join(labels) if labels else None
 
 
 def _extract_2_to_3_sentences(text: str, max_chars: int = 440) -> str:
@@ -433,6 +525,48 @@ def _extract_2_to_3_sentences(text: str, max_chars: int = 440) -> str:
     if result and result[-1] not in ".!?":
         result += "."
     return result
+
+
+def _extract_key_points(detail_paragraphs: list[str], summary_it: str, max_points: int = 4) -> list[str]:
+    """Select 3-4 distinct, high-information Italian factual takeaways from the article paragraphs."""
+    all_sents: list[str] = []
+    for p in detail_paragraphs:
+        safe = re.sub(r"\b(U\.S|U\.K|Dr|Mr|Ms|St|Inc|Ltd|vs|v\d)\.", lambda m: m.group(0).replace(".", "§"), p)
+        for s in re.split(r"(?<=[.!?])\s+", safe):
+            clean_s = s.replace("§", ".").strip()
+            if 55 <= len(clean_s) <= 240:
+                all_sents.append(clean_s)
+
+    if len(all_sents) < 3:
+        return []
+
+    scored: list[tuple[float, int, str]] = []
+    sum_low = summary_it.lower()
+    for idx, sent in enumerate(all_sents):
+        # Prefer sentences that add NEW information beyond the opening summary.
+        overlap_penalty = -3.0 if sent[:45].lower() in sum_low else 0.0
+        signal = 0.0
+        if re.search(r"\b\d+(?:[.,]\d+)?\s*(%|milioni|miliardi|mila|giorni|mesi|anni|euro|dollari|mw|gb|cvss)\b", sent, re.I):
+            signal += 3.5
+        if re.search(r"\b(CVE-\d{4}-|patch|aggiornamento|vulnerabilità|blocco|tribunale|governo|accordo|lancio|versione|milioni|miliardi|nuove norme|bankitalia|cisa|csirt)\b", sent, re.I):
+            signal += 2.5
+        if re.search(r"[«\"']", sent):
+            signal += 1.2
+        if idx >= 1:
+            signal += 1.0
+        scored.append((signal + overlap_penalty, idx, sent))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    chosen_idx: list[tuple[int, str]] = []
+    for _, idx, sent in scored:
+        if any(sent[:40].lower() in prev.lower() or prev[:40].lower() in sent.lower() for _, prev in chosen_idx):
+            continue
+        chosen_idx.append((idx, sent))
+        if len(chosen_idx) >= max_points:
+            break
+
+    chosen_idx.sort(key=lambda x: x[0])
+    return [s for _, s in chosen_idx]
 
 
 def _build_grounded_summary_it(item: dict[str, Any], title_it: str, desc_it: str) -> str:
@@ -514,11 +648,11 @@ def _build_grounded_why_it_matters(item: dict[str, Any], title_it: str, summary_
         return "Segnale utile per distinguere i progressi reali dell'intelligenza artificiale dall'hype di mercato."
 
     if cat == "informatica":
-        if re.search(r"\b(sicurezza|vulnerabilit|privacy|crittografia|breach|attacc)\b", text):
-            return "Incide sulla sicurezza di software o servizi molto diffusi, utile per decidere aggiornamenti o contromisure."
-        if re.search(r"\b(veicoli elettrici|auto elettriche|ev|tesla|bmw|batterie)\b", text):
-            return "Fotografa il divario tecnologico e industriale sull'elettrico tra costruttori europei, americani e asiatici."
-        if re.search(r"\b(hardware|chip|pc|handheld|portatil|linux|windows|apple|google|os3|gadget)\b", text):
+        if re.search(r"\b(sicurezza|vulnerabilit|privacy|crittografia|breach|attacc|paesi bassi|tribunale)\b", text):
+            return "Incide su privacy, regolamentazione o sicurezza di prodotti molto diffusi in Europa e a livello globale."
+        if re.search(r"\b(nvidia|huang|chip|cpu|gpu|semiconduttor)\b", text):
+            return "Aiuta a leggere le scelte strategiche e di governance dietro l'ecosistema hardware e chip oggi dominante."
+        if re.search(r"\b(hardware|pc|handheld|portatil|linux|windows|apple|google|os3|gadget)\b", text):
             return "Evidenzia la direzione concreta di piattaforme hardware e sistemi operativi per utenti e sviluppatori."
         return "Analisi di riferimento dalle testate tecniche principali su trend e scelte industriali del settore."
 
@@ -545,8 +679,8 @@ def _build_grounded_why_it_matters(item: dict[str, Any], title_it: str, summary_
     if cat == "xbox":
         if re.search(r"\b(game pass|abbonament|cannibal)\b", text):
             return "Chiave per capire la sostenibilità economica di Game Pass e l'impatto sulle strategie dei publisher su Xbox."
-        if re.search(r"\b(quick resume|handheld|windows|pc|launcher|console)\b", text):
-            return "Mostra la convergenza sempre più stretta tra esperienza console Xbox, PC gaming e dispositivi portatili."
+        if re.search(r"\b(quick resume|handheld|windows|pc|launcher|console|xllama)\b", text):
+            return "Mostra l'evoluzione tecnica tra ecosistema console Xbox, PC gaming e nuovi utilizzi dell'hardware."
         if re.search(r"\b(2027|uscite|giochi|esclusiv|catalogo)\b", text):
             return "Aiuta a inquadrare la roadmap dei prossimi titoli principali e delle esclusive in arrivo nell'ecosistema Xbox."
         return "Aggiornamento rilevante su titoli, funzionalità o strumenti dedicati alla piattaforma Xbox."
@@ -569,7 +703,7 @@ def _enhance_with_gemini_if_configured(curated_by_cat: dict[str, list[dict[str, 
             "category": it["category"],
             "source": it["source_name"],
             "title": it["title_raw"],
-            "excerpt": (it.get("description_raw") or "")[:650],
+            "excerpt": (it.get("full_text_raw") or it.get("description_raw") or "")[:1600],
             "ot": it.get("ot"),
         }
         for idx, it in enumerate(flat_items)
@@ -579,6 +713,7 @@ def _enhance_with_gemini_if_configured(curated_by_cat: dict[str, list[dict[str, 
         "Sei un caporedattore italiano rigoroso. Per ogni articolo nell'array JSON fornito, produci un oggetto JSON "
         "con: idx (intero), title_it (titolo chiaro e naturale in italiano, senza clickbait), "
         "summary_it (riassunto fedele di 2-3 frasi in italiano), why_it_matters (1 frase concisa su perché è importante), "
+        "key_points (array di 3-4 punti chiave sintetici in italiano basati SOLO sul testo fornito), "
         "mitigations_it (solo per ot_ics se ci sono mitigazioni nel testo/campo ot, altrimenti null). "
         "REGOLA ASSOLUTA: usa SOLO fatti realmente presenti nei dati forniti. NON inventare dettagli, numeri, CVE, prodotti o link. "
         "Rispondi ESCLUSIVAMENTE con un array JSON valido.\n\n"
@@ -602,7 +737,7 @@ def _enhance_with_gemini_if_configured(curated_by_cat: dict[str, list[dict[str, 
             headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
             method="POST",
         )
-        resp_data = json.loads(urllib.request.urlopen(req, timeout=28).read().decode("utf-8"))
+        resp_data = json.loads(urllib.request.urlopen(req, timeout=35).read().decode("utf-8"))
         text_out = resp_data["candidates"][0]["content"]["parts"][0]["text"]
         refined = json.loads(text_out)
         if not isinstance(refined, list):
@@ -618,6 +753,8 @@ def _enhance_with_gemini_if_configured(curated_by_cat: dict[str, list[dict[str, 
                 it["summary"] = str(r["summary_it"]).strip()
             if r.get("why_it_matters"):
                 it["why_it_matters"] = str(r["why_it_matters"]).strip()
+            if isinstance(r.get("key_points"), list) and r["key_points"]:
+                it["key_points"] = [str(x).strip() for x in r["key_points"] if str(x).strip()][:5]
             if it.get("ot") and r.get("mitigations_it"):
                 it["ot"]["mitigations"] = str(r["mitigations_it"]).strip()
         return True
@@ -632,15 +769,44 @@ def _finalize_item(
     lang = item.get("lang", "en")
     title_raw = item["title"]
     desc_raw = item.get("description", "")
+    raw_paras = [p.strip() for p in (item.get("paragraphs") or []) if p and p.strip()][:9]
 
     title_it = translate_to_italian(title_raw, lang, store)
-    desc_it = translate_to_italian(desc_raw, lang, store) if desc_raw else ""
+    detail_paragraphs = translate_paragraphs_to_italian(raw_paras, lang, store)
+
+    # Use translated paragraphs for summary if available (cleaner, avoids [...] RSS truncation).
+    if detail_paragraphs:
+        desc_it = " ".join(detail_paragraphs[:2])
+    else:
+        desc_it = translate_to_italian(desc_raw, lang, store) if desc_raw else ""
 
     ot_clean = None
     if item.get("ot"):
         ot_raw = dict(item["ot"])
-        mit_raw = ot_raw.get("mitigations")
-        mit_it = translate_to_italian(mit_raw, lang, store) if mit_raw else None
+        mit_list_raw = [m for m in (ot_raw.get("mitigations_list") or []) if m]
+        if not mit_list_raw and ot_raw.get("mitigations"):
+            mit_list_raw = [ot_raw["mitigations"]]
+        mit_list_it = translate_paragraphs_to_italian(mit_list_raw, lang, store) if mit_list_raw else []
+        mit_it = mit_list_it[0] if mit_list_it else None
+
+        cve_details_raw = ot_raw.get("cve_details") or []
+        cve_descs_raw = [c.get("description") or "" for c in cve_details_raw]
+        cve_descs_it = (
+            translate_paragraphs_to_italian(cve_descs_raw, "en", store)
+            if any(cve_descs_raw)
+            else [""] * len(cve_details_raw)
+        )
+        cve_details_clean = []
+        for c_obj, c_desc_it in zip(cve_details_raw, cve_descs_it):
+            cve_details_clean.append(
+                {
+                    "cve": c_obj["cve"],
+                    "description": c_desc_it or None,
+                    "cvss_score": c_obj.get("cvss_score"),
+                    "cvss_severity": c_obj.get("cvss_severity"),
+                }
+            )
+
         ot_raw["mitigations_it"] = mit_it
         ot_clean = {
             "advisory_id": ot_raw.get("advisory_id"),
@@ -649,13 +815,27 @@ def _finalize_item(
             "cves": ot_raw.get("cves") or [],
             "cvss_score": ot_raw.get("cvss_score"),
             "cvss_severity": ot_raw.get("cvss_severity"),
+            "cvss_vector": ot_raw.get("cvss_vector"),
+            "cvss_summary_it": describe_cvss_vector_it(ot_raw.get("cvss_vector")),
             "mitigations": mit_it,
+            "mitigations_list": mit_list_it,
             "kev": bool(ot_raw.get("kev")),
+            "kev_due_date": ot_raw.get("kev_due_date"),
+            "ransomware_use": ot_raw.get("ransomware_use"),
+            "cve_details": cve_details_clean,
         }
         item["ot"] = ot_raw
 
     summary_it = _build_grounded_summary_it(item, title_it, desc_it)
     why_it = _build_grounded_why_it_matters(item, title_it, summary_it)
+
+    if not detail_paragraphs and summary_it:
+        detail_paragraphs = [summary_it]
+
+    key_points = _extract_key_points(detail_paragraphs, summary_it, max_points=4)
+    total_words = sum(len(p.split()) for p in detail_paragraphs)
+    reading_minutes = max(1, math.ceil(total_words / 185)) if total_words >= 70 else 1
+    is_excerpt_only = len(detail_paragraphs) <= 1 and total_words < 85
 
     dt = parse_datetime_utc(item["published_at"]) or now
     age_hours = max(0.0, (now - dt).total_seconds() / 3600.0)
@@ -666,8 +846,14 @@ def _finalize_item(
         "title": title_it,
         "title_raw": title_raw,
         "description_raw": desc_raw,
+        "full_text_raw": " ".join(raw_paras[:5]),
+        "author": item.get("author"),
         "summary": summary_it,
         "why_it_matters": why_it,
+        "key_points": key_points,
+        "detail_paragraphs": detail_paragraphs,
+        "reading_minutes": reading_minutes,
+        "is_excerpt_only": is_excerpt_only,
         "source_name": item["source_name"],
         "url": item["url"],
         "published_at": dt.isoformat(),
@@ -765,6 +951,7 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
         selected_by_cat[cat_id] = chosen
         window_by_cat[cat_id] = FALLBACK_WINDOW_HOURS if extended else PRIMARY_WINDOW_HOURS
 
+    # Deep-fetch multi-paragraph content & real OT CVEs for the ~29 selected items only.
     flat_selected = [it for items in selected_by_cat.values() for it in items]
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(enrich_direct_article_page, flat_selected))
@@ -778,7 +965,7 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
         selected_by_cat["ot_ics"].sort(key=lambda x: (-x["importance_score"], x["age_hours"]))
 
     curated_by_cat: dict[str, list[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         future_map = {}
         for cat in CATEGORIES:
             cid = cat["id"]
@@ -795,6 +982,7 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
         for it in items:
             it.pop("title_raw", None)
             it.pop("description_raw", None)
+            it.pop("full_text_raw", None)
 
     all_curated = [it for items in curated_by_cat.values() for it in items]
     all_curated.sort(key=lambda x: (-x["importance_score"], x["age_hours"]))

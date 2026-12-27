@@ -1,4 +1,4 @@
-"""Concurrent RSS/Atom, CISA CSAF OT, CISA KEV, and MITRE CVE fetcher with encrypted cache fallback."""
+"""Concurrent RSS/Atom, CISA CSAF OT, CISA KEV, MITRE CVE fetcher + deep article paragraph extraction."""
 
 from __future__ import annotations
 
@@ -37,6 +37,18 @@ _CSAF_BASE = "https://raw.githubusercontent.com/cisagov/CSAF/develop/csaf_files/
 _KEV_LOCK = threading.Lock()
 _KEV_BY_CVE: dict[str, dict[str, Any]] = {}
 
+_BOILERPLATE_RE = re.compile(
+    r"(\bcookie\b|\bsubscribe\b|\bnewsletter\b|\bsign up\b|\bprivacy policy\b|\bterms of service\b|"
+    r"\bciso forum\b|\bvirtual roundtable\b|\ball rights reserved\b|\briproduzione riservata\b|"
+    r"\babbonati\b|\babbonamento\b|\baccedi\b|puoi leggere tutti|contenuti ogni \d+ giorni|"
+    r"per maggiori informazioni sui servizi di ansa|tutti i contenuti di ansa\.it|consentless|profilazione e tracciamento|"
+    r"condizioni generali di servizio|scegli il piano di|€\s*\d+[,.]\d+|senza pubblicità|"
+    r"\bfollow us on\b|\bshare this article\b|\bcomments?\s*section\b|\baffiliate link\b|"
+    r"\bwe may earn a commission\b|\bread more:\b|\brelated:\b|\bmost popular\b|\badvertisement\b|"
+    r"questo sito utilizza|informativa sulla privacy|iscriviti alla newsletter|copyright ©)",
+    re.IGNORECASE,
+)
+
 
 def _http_get(url: str, timeout: int = HTTP_TIMEOUT_SECONDS) -> bytes:
     req = urllib.request.Request(
@@ -62,8 +74,80 @@ def clean_html(raw: str | None) -> str:
     text = re.sub(r"\bL['’]articolo .*? proviene da .*?\.?$", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\bRead\s+(?:the\s+)?full\s+(?:story|article).*?$", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\bContinue reading\b.*?$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*\[\s*(?:\.\.\.|…)\s*\]\s*$", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_chars: int) -> list[str]:
+    cleaned_body = re.sub(
+        r"<(script|style|noscript|nav|header|footer|aside|form|figure|figcaption|svg|iframe|button)[^>]*>.*?</\1>",
+        " ",
+        fragment,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    paras: list[str] = []
+    seen_prefixes: set[str] = set()
+    total_chars = 0
+
+    for m in re.finditer(r"<(?:p|li)\b[^>]*>(.*?)</(?:p|li)>", cleaned_body, flags=re.IGNORECASE | re.DOTALL):
+        txt = clean_html(m.group(1))
+        if len(txt) < 55 or len(txt) > 950:
+            continue
+        if _BOILERPLATE_RE.search(txt):
+            continue
+        if txt.count("|") >= 3 or txt.startswith(("Image:", "Photo:", "Credit:", "Illustration:", "Meteo ")):
+            continue
+        if len(txt.split()) < 10:
+            continue
+        pref = txt[:55].lower()
+        if pref in seen_prefixes:
+            continue
+        seen_prefixes.add(pref)
+        paras.append(txt)
+        total_chars += len(txt)
+        if len(paras) >= max_paragraphs or total_chars >= max_total_chars:
+            break
+    return paras
+
+
+def extract_paragraphs_from_html(raw_html: str | None, max_paragraphs: int = 12, max_total_chars: int = 4200) -> list[str]:
+    """Extract clean, ordered article paragraphs from RSS content or full HTML."""
+    if not raw_html:
+        return []
+    unescaped = html.unescape(raw_html)
+
+    candidates: list[str] = []
+    # 1. Explicit ANSA/news rich-text start marker (sliced safely without stopping at nested </div>).
+    ansa_pos = re.search(r'class="[^"]*(?:post-single-text|news-txt)[^"]*"', unescaped, re.IGNORECASE)
+    if ansa_pos:
+        candidates.append(unescaped[ansa_pos.start() : ansa_pos.start() + 18000])
+
+    # 2. Largest <article> block (avoids tiny sidebar teaser <article> cards).
+    article_blocks = re.findall(r"<article\b[^>]*>(.*?)</article>", unescaped, flags=re.IGNORECASE | re.DOTALL)
+    if article_blocks:
+        longest_article = max(article_blocks, key=len)
+        if len(longest_article) > 500:
+            candidates.append(longest_article)
+
+    # 3. Largest <main> block.
+    main_blocks = re.findall(r"<main\b[^>]*>(.*?)</main>", unescaped, flags=re.IGNORECASE | re.DOTALL)
+    if main_blocks:
+        longest_main = max(main_blocks, key=len)
+        if len(longest_main) > 500:
+            candidates.append(longest_main)
+
+    # 4. Full document fallback.
+    candidates.append(unescaped)
+
+    best: list[str] = []
+    for frag in candidates:
+        paras = _extract_paras_from_fragment(frag, max_paragraphs, max_total_chars)
+        if len(paras) >= 4:
+            return paras
+        if len(paras) > len(best):
+            best = paras
+    return best
 
 
 def parse_datetime_utc(value: str | None) -> datetime | None:
@@ -151,7 +235,11 @@ def _parse_rss_or_atom(source: dict[str, Any], raw_xml: bytes) -> list[dict[str,
                 if not link and href:
                     link = href
             pub_raw = entry.findtext(f"{ATOM_NS}published") or entry.findtext(f"{ATOM_NS}updated") or ""
-            raw_desc = entry.findtext(f"{ATOM_NS}summary") or entry.findtext(f"{ATOM_NS}content") or ""
+            summary_raw = entry.findtext(f"{ATOM_NS}summary") or ""
+            content_raw = entry.findtext(f"{ATOM_NS}content") or ""
+            raw_desc = content_raw if len(content_raw) > len(summary_raw) + 40 else summary_raw
+            author_el = entry.find(f"{ATOM_NS}author/{ATOM_NS}name")
+            author = clean_html(author_el.text) if author_el is not None and author_el.text else None
             src_tag = None
         else:
             raw_title = entry.findtext("title") or ""
@@ -160,6 +248,7 @@ def _parse_rss_or_atom(source: dict[str, Any], raw_xml: bytes) -> list[dict[str,
             desc_short = entry.findtext("description") or ""
             content_full = entry.findtext(f"{CONTENT_NS}encoded") or ""
             raw_desc = content_full if len(content_full) > len(desc_short) + 40 else desc_short
+            author = clean_html(entry.findtext(f"{DC_NS}creator") or entry.findtext("author")) or None
             src_tag = entry.findtext("source")
 
         dt = parse_datetime_utc(pub_raw)
@@ -170,17 +259,22 @@ def _parse_rss_or_atom(source: dict[str, Any], raw_xml: bytes) -> list[dict[str,
             title, publisher = _split_gnews_title_and_source(raw_title, src_tag)
             source_name = publisher or source["name"]
             desc = ""
+            paragraphs: list[str] = []
+            author = None
         else:
             title = clean_html(raw_title)
             source_name = _normalize_source_name(source["name"])
+            paragraphs = extract_paragraphs_from_html(raw_desc, max_paragraphs=10, max_total_chars=3800)
             desc = clean_html(raw_desc)
             if desc.lower().strip(". ") == title.lower().strip(". "):
                 desc = ""
+            if not paragraphs and desc and len(desc) >= 48:
+                paragraphs = [desc]
 
         if not title:
             continue
-        if len(desc) > 1500:
-            desc = desc[:1500].rsplit(" ", 1)[0] + "..."
+        if len(desc) > 2200:
+            desc = desc[:2200].rsplit(" ", 1)[0]
 
         parsed.append(
             {
@@ -192,7 +286,9 @@ def _parse_rss_or_atom(source: dict[str, Any], raw_xml: bytes) -> list[dict[str,
                 "topic_filter": source.get("topic_filter"),
                 "is_gnews": is_gnews,
                 "title": title,
+                "author": author if (author and len(author) <= 80 and "@" not in author) else None,
                 "description": desc,
+                "paragraphs": paragraphs[:10],
                 "url": link,
                 "published_at": dt.isoformat(),
                 "ot": None,
@@ -267,12 +363,13 @@ def _fetch_cisa_csaf(source: dict[str, Any]) -> list[dict[str, Any]]:
             prefix = "ics-medical-advisories" if slug.startswith("icsma-") else "ics-advisories"
             url = f"https://www.cisa.gov/news-events/{prefix}/{slug}"
 
-        summary_parts = [
+        note_paragraphs = [
             clean_html(n.get("text"))
             for n in (document.get("notes") or [])
-            if (n.get("category") or "").lower() in ("summary", "general") and n.get("text")
+            if (n.get("category") or "").lower() in ("summary", "general", "details", "other") and n.get("text")
         ]
-        summary = " ".join(summary_parts)[:1200]
+        note_paragraphs = [p for p in note_paragraphs if len(p) >= 35][:8]
+        summary = " ".join(note_paragraphs)[:1800]
 
         vendors: list[str] = []
         products: list[str] = []
@@ -281,6 +378,7 @@ def _fetch_cisa_csaf(source: dict[str, Any]) -> list[dict[str, Any]]:
         cves: list[str] = []
         best_score: float | None = None
         best_severity: str | None = None
+        best_vector: str | None = None
         mitigations: list[str] = []
 
         for vuln in doc.get("vulnerabilities") or []:
@@ -295,6 +393,7 @@ def _fetch_cisa_csaf(source: dict[str, Any]) -> list[dict[str, Any]]:
                         if best_score is None or val > best_score:
                             best_score = val
                             best_severity = (block.get("baseSeverity") or _cvss_to_severity(val)).upper()
+                            best_vector = block.get("vectorString")
             for rem in vuln.get("remediations") or []:
                 det = clean_html(rem.get("details"))
                 if det and det not in mitigations:
@@ -311,18 +410,25 @@ def _fetch_cisa_csaf(source: dict[str, Any]) -> list[dict[str, Any]]:
                 "topic_filter": None,
                 "is_gnews": False,
                 "title": full_title,
+                "author": "CISA",
                 "description": summary,
+                "paragraphs": note_paragraphs,
                 "url": url,
                 "published_at": release_dt.isoformat(),
                 "ot": {
                     "advisory_id": advisory_id or None,
-                    "vendors": vendors[:4],
-                    "products": products[:6],
+                    "vendors": vendors[:6],
+                    "products": products[:8],
                     "cves": cves[:8],
                     "cvss_score": best_score,
                     "cvss_severity": best_severity,
+                    "cvss_vector": best_vector,
                     "mitigations": " ".join(mitigations[:2])[:600] if mitigations else None,
+                    "mitigations_list": mitigations[:5],
                     "kev": False,
+                    "kev_due_date": None,
+                    "ransomware_use": None,
+                    "cve_details": [],
                 },
             }
         )
@@ -353,7 +459,11 @@ def _fetch_cisa_kev(source: dict[str, Any]) -> list[dict[str, Any]]:
         vuln_name = (v.get("vulnerabilityName") or "").strip()
         short_desc = clean_html(v.get("shortDescription"))
         action = clean_html(v.get("requiredAction"))
+        due_date = (v.get("dueDate") or "").strip() or None
+        ransomware = (v.get("knownRansomwareCampaignUse") or "").strip() or None
+
         title = f"CISA KEV — {vendor} {product}: {vuln_name}" if vuln_name else f"CISA KEV — {vendor} {product} ({cve})"
+        paras = [p for p in [short_desc, action] if p]
         items.append(
             {
                 "source_id": source["id"],
@@ -364,7 +474,9 @@ def _fetch_cisa_kev(source: dict[str, Any]) -> list[dict[str, Any]]:
                 "topic_filter": None,
                 "is_gnews": False,
                 "title": title,
+                "author": "CISA",
                 "description": short_desc,
+                "paragraphs": paras,
                 "url": f"https://nvd.nist.gov/vuln/detail/{cve}",
                 "published_at": dt.isoformat(),
                 "ot": {
@@ -374,8 +486,13 @@ def _fetch_cisa_kev(source: dict[str, Any]) -> list[dict[str, Any]]:
                     "cves": [cve],
                     "cvss_score": None,
                     "cvss_severity": None,
+                    "cvss_vector": None,
                     "mitigations": action or None,
+                    "mitigations_list": [action] if action else [],
                     "kev": True,
+                    "kev_due_date": due_date,
+                    "ransomware_use": ransomware if ransomware == "Known" else None,
+                    "cve_details": [],
                 },
             }
         )
@@ -387,13 +504,13 @@ def fetch_cve_metadata(cve_id: str, store: EncryptedStateStore) -> dict[str, Any
     if not CVE_REGEX.fullmatch(cve_norm):
         return None
     cached = store.get_cached_cve(cve_norm)
-    if cached is not None:
+    if cached is not None and "cvss_vector" in cached and "description" in cached:
         return cached
     try:
         raw = _http_get(f"https://cveawg.mitre.org/api/cve/{urllib.parse.quote(cve_norm)}", timeout=8)
         data = json.loads(raw)
     except Exception:
-        return None
+        return cached
 
     cna = (data.get("containers") or {}).get("cna") or {}
     adp_list = (data.get("containers") or {}).get("adp") or []
@@ -408,8 +525,16 @@ def fetch_cve_metadata(cve_id: str, store: EncryptedStateStore) -> dict[str, Any
         if p and p.lower() not in ("n/a", "unknown") and p not in products:
             products.append(p)
 
+    descriptions = [
+        clean_html(d.get("value"))
+        for d in (cna.get("descriptions") or [])
+        if d.get("value") and (d.get("lang") or "en").lower().startswith("en")
+    ]
+    cve_desc = descriptions[0][:750] if descriptions else None
+
     best_score: float | None = None
     best_severity: str | None = None
+    best_vector: str | None = None
     metric_blocks = list(cna.get("metrics") or [])
     for adp in adp_list:
         metric_blocks.extend(adp.get("metrics") or [])
@@ -422,6 +547,7 @@ def fetch_cve_metadata(cve_id: str, store: EncryptedStateStore) -> dict[str, Any
                 if best_score is None or val > best_score:
                     best_score = val
                     best_severity = (m.get("baseSeverity") or _cvss_to_severity(val)).upper()
+                    best_vector = m.get("vectorString")
 
     solutions = [clean_html(s.get("value")) for s in (cna.get("solutions") or []) if s.get("value")]
     workarounds = [clean_html(w.get("value")) for w in (cna.get("workarounds") or []) if w.get("value")]
@@ -429,32 +555,47 @@ def fetch_cve_metadata(cve_id: str, store: EncryptedStateStore) -> dict[str, Any
 
     payload = {
         "cve_id": cve_norm,
-        "vendors": vendors[:4],
-        "products": products[:5],
+        "description": cve_desc,
+        "vendors": vendors[:5],
+        "products": products[:6],
         "cvss_score": best_score,
         "cvss_severity": best_severity,
-        "mitigations": " ".join(mitigation_parts[:2])[:500] if mitigation_parts else None,
+        "cvss_vector": best_vector,
+        "mitigations": " ".join(mitigation_parts[:2])[:700] if mitigation_parts else None,
+        "mitigations_list": mitigation_parts[:4],
     }
     store.save_cached_cve(cve_norm, payload)
     return payload
 
 
 def enrich_direct_article_page(item: dict[str, Any]) -> None:
+    """Politely fetch rich multi-paragraph text, author, and real CVE IDs for the final selected ~29 direct articles."""
     if item.get("is_gnews"):
         return
     url = item.get("url", "")
     if not url.startswith("http") or "nvd.nist.gov/vuln/detail/" in url or "cisa.gov/news-events/ics" in url:
         return
 
-    needs_text = len(item.get("description", "")) < 220
+    existing_paras = list(item.get("paragraphs") or [])
+    existing_len = sum(len(p) for p in existing_paras)
+    needs_depth = existing_len < 1600 or len(existing_paras) < 4
     needs_ot_cves = item.get("category") == "ot_ics" and not ((item.get("ot") or {}).get("cves"))
-    if not needs_text and not needs_ot_cves:
+    if not needs_depth and not needs_ot_cves:
         return
 
     try:
-        raw_html = _http_get(url, timeout=6).decode("utf-8", errors="ignore")
+        raw_html = _http_get(url, timeout=7).decode("utf-8", errors="ignore")
     except Exception:
         return
+
+    if not item.get("author"):
+        auth_m = re.search(
+            r'<meta[^>]+name=["\']author["\'][^>]+content=["\']([^"\']{2,70})["\']',
+            raw_html,
+            re.IGNORECASE,
+        )
+        if auth_m:
+            item["author"] = clean_html(auth_m.group(1))
 
     if needs_ot_cves:
         found_cves = sorted({m.upper() for m in CVE_REGEX.findall(raw_html)})
@@ -463,49 +604,25 @@ def enrich_direct_article_page(item: dict[str, Any]) -> None:
             ot["cves"] = found_cves[:6]
             item["ot"] = ot
 
-    if needs_text:
-        og_match = re.search(
-            r'<meta[^>]+(?:property|name)=["\'](?:og:description|description)["\'][^>]+content=["\']([^"\']{60,450})["\']',
-            raw_html,
-            re.IGNORECASE,
-        )
-        lead_parts: list[str] = []
-        if og_match:
-            og_text = clean_html(og_match.group(1))
-            if og_text and og_text.lower().strip(". ") != item["title"].lower().strip(". "):
-                lead_parts.append(og_text)
-
-        body_clean = re.sub(
-            r"<(script|style|nav|header|footer|aside|form)[^>]*>.*?</\1>",
-            " ",
-            raw_html,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        boilerplate = re.compile(
-            r"(\bcookie\b|\bsubscribe\b|\bnewsletter\b|\bsign up\b|\bprivacy policy\b|"
-            r"\bciso forum\b|\bvirtual roundtable\b|\ball rights reserved\b|\briproduzione riservata\b|"
-            r"\babbonati\b|\babbonamento\b|\baccedi\b|puoi leggere tutti|contenuti ogni \d+ giorni|"
-            r"per maggiori informazioni sui servizi di ansa|ansa\.it|€\s*\d+[,.]\d+|senza pubblicità)",
-            re.IGNORECASE,
-        )
-        for m in re.finditer(r"<p[^>]*>(.*?)</p>", body_clean, re.IGNORECASE | re.DOTALL):
-            txt = clean_html(m.group(1))
-            if len(txt) < 65 or len(txt) > 520 or boilerplate.search(txt):
-                continue
-            if any(txt[:45].lower() in existing.lower() for existing in lead_parts):
-                continue
-            lead_parts.append(txt)
-            if len(" ".join(lead_parts)) >= 420 or len(lead_parts) >= 3:
-                break
-
-        if lead_parts:
-            existing = item.get("description", "").strip()
-            if existing and existing[-1] not in ".!?":
-                existing += "."
-            combined = f"{existing} {' '.join(lead_parts)}".strip() if existing else " ".join(lead_parts)
-            if existing and lead_parts[0].lower().startswith(existing[:45].lower()):
-                combined = " ".join(lead_parts)
-            item["description"] = combined[:1200]
+    if needs_depth:
+        page_paras = extract_paragraphs_from_html(raw_html, max_paragraphs=10, max_total_chars=3800)
+        if page_paras and sum(len(p) for p in page_paras) > existing_len:
+            item["paragraphs"] = page_paras
+            # Also upgrade description if the RSS snippet was truncated with [...] or short.
+            if existing_len < 300 or "[...]" in item.get("description", ""):
+                item["description"] = " ".join(page_paras[:3])[:1400]
+        elif not existing_paras:
+            og_match = re.search(
+                r'<meta[^>]+(?:property|name)=["\'](?:og:description|description)["\'][^>]+content=["\']([^"\']{55,480})["\']',
+                raw_html,
+                re.IGNORECASE,
+            )
+            if og_match:
+                og_text = clean_html(og_match.group(1))
+                if og_text and og_text.lower().strip(". ") != item["title"].lower().strip(". "):
+                    item["paragraphs"] = [og_text]
+                    if len(item.get("description", "")) < 100:
+                        item["description"] = og_text
 
 
 def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> dict[str, Any] | None:
@@ -513,7 +630,9 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
         return None
 
     existing = item.get("ot") or {}
-    combined_text = f"{item.get('title', '')} {item.get('description', '')}"
+    combined_text = " ".join(
+        [item.get("title", ""), item.get("description", ""), " ".join(item.get("paragraphs") or [])]
+    )
 
     cves = list(existing.get("cves") or [])
     for found in CVE_REGEX.findall(combined_text):
@@ -525,9 +644,16 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
     products = list(existing.get("products") or [])
     cvss_score = existing.get("cvss_score")
     cvss_severity = existing.get("cvss_severity")
+    cvss_vector = existing.get("cvss_vector")
     mitigations = existing.get("mitigations")
+    mitigations_list = list(existing.get("mitigations_list") or [])
+    if mitigations and mitigations not in mitigations_list:
+        mitigations_list.insert(0, mitigations)
     kev = bool(existing.get("kev"))
+    kev_due_date = existing.get("kev_due_date")
+    ransomware_use = existing.get("ransomware_use")
     advisory_id = existing.get("advisory_id")
+    cve_details: list[dict[str, Any]] = []
 
     if cvss_score is None:
         m = CVSS_REGEX.search(combined_text)
@@ -548,14 +674,22 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
                 vp = (kev_entry.get("vendorProject") or "").strip()
                 pr = (kev_entry.get("product") or "").strip()
                 act = clean_html(kev_entry.get("requiredAction"))
+                due = (kev_entry.get("dueDate") or "").strip() or None
+                rw = (kev_entry.get("knownRansomwareCampaignUse") or "").strip() or None
                 if vp and vp not in vendors:
                     vendors.append(vp)
                 if pr and pr not in products:
                     products.append(pr)
+                if due and not kev_due_date:
+                    kev_due_date = due
+                if rw == "Known":
+                    ransomware_use = "Known"
+                if act and act not in mitigations_list:
+                    mitigations_list.insert(0, act)
                 if act and not mitigations:
                     mitigations = act
 
-    for cve in cves[:4]:
+    for cve in cves[:5]:
         meta = fetch_cve_metadata(cve, store)
         if not meta:
             continue
@@ -569,8 +703,23 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
             if cvss_score is None or float(meta["cvss_score"]) > float(cvss_score):
                 cvss_score = float(meta["cvss_score"])
                 cvss_severity = meta.get("cvss_severity") or _cvss_to_severity(cvss_score)
+                if meta.get("cvss_vector"):
+                    cvss_vector = meta["cvss_vector"]
+        elif meta.get("cvss_vector") and not cvss_vector:
+            cvss_vector = meta["cvss_vector"]
+        for m_item in meta.get("mitigations_list") or []:
+            if m_item and m_item not in mitigations_list:
+                mitigations_list.append(m_item)
         if not mitigations and meta.get("mitigations"):
             mitigations = meta["mitigations"]
+        cve_details.append(
+            {
+                "cve": cve,
+                "description": meta.get("description"),
+                "cvss_score": meta.get("cvss_score"),
+                "cvss_severity": meta.get("cvss_severity"),
+            }
+        )
 
     if not vendors:
         known_ot_vendors = [
@@ -578,35 +727,44 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
             "Honeywell", "ABB", "GE Vernova", "Emerson", "Yokogawa", "Omron", "Moxa",
             "Advantech", "Phoenix Contact", "WAGO", "B&R", "Delta Electronics",
             "Hitachi Energy", "Johnson Controls", "Xona", "Quantum", "Six Apart",
-            "GL.iNet", "Fortinet", "Ivanti", "Cisco", "Palo Alto Networks", "F5", "ScyllaDB",
+            "GL.iNet", "Fortinet", "Ivanti", "Cisco", "Palo Alto Networks", "F5", "ScyllaDB", "Nexi", "A2A",
         ]
         low_text = combined_text.lower()
         for kv in known_ot_vendors:
             if re.search(rf"\b{re.escape(kv.lower())}\b", low_text):
                 vendors.append(kv)
 
-    if not mitigations:
+    if not mitigations_list:
         for sent in re.split(r"(?<=[.!?])\s+", f"{item.get('description', '')} {item.get('title', '')}"):
             if re.search(
                 r"\b(patch|update to|upgrade to|mitigat|workaround|firmware|aggiornare|aggiornamento alla versione|mitigazion|disabilitare)\b",
                 sent,
                 re.IGNORECASE,
             ):
-                mitigations = sent.strip()[:360]
+                mitigations = sent.strip()[:420]
+                mitigations_list.append(mitigations)
                 break
 
-    if not any([advisory_id, vendors, products, cves, cvss_score is not None, mitigations, kev]):
+    if mitigations_list and not mitigations:
+        mitigations = mitigations_list[0]
+
+    if not any([advisory_id, vendors, products, cves, cvss_score is not None, mitigations_list, kev]):
         return None
 
     return {
         "advisory_id": advisory_id,
-        "vendors": vendors[:4],
-        "products": products[:5],
+        "vendors": vendors[:6],
+        "products": products[:8],
         "cves": cves[:6],
         "cvss_score": cvss_score,
         "cvss_severity": cvss_severity,
+        "cvss_vector": cvss_vector,
         "mitigations": mitigations,
+        "mitigations_list": mitigations_list[:5],
         "kev": kev,
+        "kev_due_date": kev_due_date,
+        "ransomware_use": ransomware_use,
+        "cve_details": cve_details[:5],
     }
 
 

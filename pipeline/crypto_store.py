@@ -14,8 +14,8 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 PBKDF2_ITERATIONS = 310_000
-MAX_TRANSLATION_ENTRIES = 600
-MAX_CVE_ENTRIES = 250
+MAX_TRANSLATION_ENTRIES = 2500
+MAX_CVE_ENTRIES = 350
 
 
 def utc_now_iso() -> str:

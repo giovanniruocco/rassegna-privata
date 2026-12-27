@@ -1,4 +1,4 @@
-/* Rassegna Privata — Client-side Web Crypto AES-256-GCM Decryption & Editorial UI */
+/* Rassegna Privata — Client-side Web Crypto AES-256-GCM Decryption, Editorial Feed & Full-Screen Italian Reader */
 
 (function () {
   "use strict";
@@ -6,11 +6,15 @@
   const SESSION_KEY = "rassegna_pass_session";
   const PERSIST_KEY = "rassegna_pass_device";
   const THEME_KEY = "rassegna_theme";
+  const READER_FONT_KEY = "rassegna_reader_large";
 
   const state = {
     passphrase: null,
     briefing: null,
+    itemsById: new Map(),
     activeCategory: "all",
+    openArticleId: null,
+    readerLarge: localStorage.getItem(READER_FONT_KEY) === "1",
     refreshTimer: null,
     reloading: false,
     toastTimeout: null,
@@ -39,6 +43,13 @@
     footerCadence: document.getElementById("footer-cadence"),
     footerSourcesSummary: document.getElementById("footer-sources-summary"),
     footerSourcesBtn: document.getElementById("footer-sources-btn"),
+
+    articleReader: document.getElementById("article-reader"),
+    readerBackBtn: document.getElementById("reader-back-btn"),
+    readerFontBtn: document.getElementById("reader-font-btn"),
+    readerTopOriginal: document.getElementById("reader-top-original"),
+    readerScroll: document.getElementById("reader-scroll"),
+    readerBody: document.getElementById("reader-body"),
 
     settingsSheet: document.getElementById("settings-sheet"),
     closeSheetBtn: document.getElementById("close-sheet-btn"),
@@ -95,12 +106,7 @@
     );
 
     const aesKey = await window.crypto.subtle.deriveKey(
-      {
-        name: "PBKDF2",
-        salt,
-        iterations,
-        hash: "SHA-256",
-      },
+      { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
       keyMaterial,
       { name: "AES-GCM", length: 256 },
       false,
@@ -113,16 +119,14 @@
         aesKey,
         ct
       );
-      const jsonText = new TextDecoder().decode(plainBuf);
-      return JSON.parse(jsonText);
+      return JSON.parse(new TextDecoder().decode(plainBuf));
     } catch (_err) {
       throw new Error("Chiave di accesso non valida.");
     }
   }
 
   async function fetchAndDecryptBriefing(passphrase) {
-    const url = `./briefing.enc.json?t=${Date.now()}`;
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await fetch(`./briefing.enc.json?t=${Date.now()}`, { cache: "no-store" });
     if (!res.ok) {
       throw new Error("Archivio cifrato non ancora disponibile. Riprova tra un minuto.");
     }
@@ -131,7 +135,7 @@
   }
 
   /* ---------------------------------------------------------
-     THEME & TOAST HELPERS
+     THEME, FONT SIZE & TOAST
      --------------------------------------------------------- */
   function applyTheme(choice) {
     const val = choice || localStorage.getItem(THEME_KEY) || "auto";
@@ -144,6 +148,11 @@
     els.themeButtons.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.themeChoice === val);
     });
+  }
+
+  function applyReaderFont() {
+    els.readerBody.classList.toggle("reader-large", state.readerLarge);
+    els.readerFontBtn.classList.toggle("active-toggle", state.readerLarge);
   }
 
   function showToast(msg) {
@@ -180,10 +189,7 @@
     if (!iso) return "--:--";
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return "--:--";
-    return new Intl.DateTimeFormat("it-IT", {
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(d);
+    return new Intl.DateTimeFormat("it-IT", { hour: "2-digit", minute: "2-digit" }).format(d);
   }
 
   function formatFullDateTime(iso) {
@@ -203,32 +209,26 @@
     const d = new Date(item.published_at);
     if (Number.isNaN(d.getTime())) return "";
     const ageH = Math.max(0, (Date.now() - d.getTime()) / 3600000);
-    const timeStr = new Intl.DateTimeFormat("it-IT", {
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(d);
+    const timeStr = new Intl.DateTimeFormat("it-IT", { hour: "2-digit", minute: "2-digit" }).format(d);
 
     if (item.extended_72h || ageH > 24) {
-      const dayStr = new Intl.DateTimeFormat("it-IT", {
-        day: "numeric",
-        month: "short",
-      }).format(d);
+      const dayStr = new Intl.DateTimeFormat("it-IT", { day: "numeric", month: "short" }).format(d);
       return `${dayStr} · ${timeStr}`;
     }
-
     if (ageH < 1) {
-      const mins = Math.max(1, Math.round(ageH * 60));
-      return `${mins} min fa · ${timeStr}`;
+      return `${Math.max(1, Math.round(ageH * 60))} min fa · ${timeStr}`;
     }
     return `${Math.round(ageH)}h fa · ${timeStr}`;
   }
 
   /* ---------------------------------------------------------
-     VIEW SWITCHING & LOCKING
+     LOCK / UNLOCK
      --------------------------------------------------------- */
   function lockNow(clearSaved = true) {
+    closeArticleReader(false);
     state.passphrase = null;
     state.briefing = null;
+    state.itemsById.clear();
     if (state.refreshTimer) {
       clearInterval(state.refreshTimer);
       state.refreshTimer = null;
@@ -247,9 +247,18 @@
     setTimeout(() => els.loginPassword.focus(), 60);
   }
 
+  function indexItems(briefing) {
+    state.itemsById.clear();
+    (briefing.top_stories || []).forEach((it) => state.itemsById.set(it.id, it));
+    (briefing.categories || []).forEach((cat) => {
+      (cat.items || []).forEach((it) => state.itemsById.set(it.id, it));
+    });
+  }
+
   function unlockView(passphrase, briefing, rememberOnDevice) {
     state.passphrase = passphrase;
     state.briefing = briefing;
+    indexItems(briefing);
     sessionStorage.setItem(SESSION_KEY, passphrase);
     if (rememberOnDevice) {
       localStorage.setItem(PERSIST_KEY, passphrase);
@@ -262,7 +271,213 @@
   }
 
   /* ---------------------------------------------------------
-     RENDERING
+     FULL-SCREEN ITALIAN ARTICLE READER
+     --------------------------------------------------------- */
+  function renderReaderOtSection(ot) {
+    if (!ot) return "";
+    const badges = [];
+    if (ot.cvss_score !== null && ot.cvss_score !== undefined) {
+      const sev = SEVERITY_IT[(ot.cvss_severity || "").toUpperCase()] || { label: "CVSS", cls: "cvss-medium" };
+      badges.push(
+        `<span class="cvss-pill ${sev.cls}">CVSS ${Number(ot.cvss_score).toFixed(1)} · ${sev.label}</span>`
+      );
+    }
+    if (ot.kev) {
+      badges.push(`<span class="kev-pill">CISA KEV · Sfruttata attivamente</span>`);
+    }
+    if (ot.ransomware_use === "Known") {
+      badges.push(`<span class="kev-pill">Uso in campagne ransomware</span>`);
+    }
+    if (ot.advisory_id) {
+      badges.push(`<span class="cve-chip">${escapeHtml(ot.advisory_id)}</span>`);
+    }
+
+    const metaRows = [];
+    if (Array.isArray(ot.vendors) && ot.vendors.length) {
+      metaRows.push(`<div class="ot-row"><span class="ot-key">Vendor:</span><span class="ot-val">${escapeHtml(ot.vendors.join(", "))}</span></div>`);
+    }
+    if (Array.isArray(ot.products) && ot.products.length) {
+      metaRows.push(`<div class="ot-row"><span class="ot-key">Prodotti coinvolti:</span><span class="ot-val">${escapeHtml(ot.products.join(", "))}</span></div>`);
+    }
+    if (ot.kev_due_date) {
+      metaRows.push(`<div class="ot-row"><span class="ot-key">Scadenza patch CISA:</span><span class="ot-val">${escapeHtml(ot.kev_due_date)}</span></div>`);
+    }
+    if (ot.cvss_summary_it) {
+      metaRows.push(`<div class="ot-row"><span class="ot-key">Profilo attacco:</span><span class="ot-val">${escapeHtml(ot.cvss_summary_it)}</span></div>`);
+    }
+    if (ot.cvss_vector) {
+      metaRows.push(`<div class="ot-row"><span class="ot-key">Vettore CVSS:</span><span class="ot-val mono-val">${escapeHtml(ot.cvss_vector)}</span></div>`);
+    }
+
+    let cvesHtml = "";
+    if (Array.isArray(ot.cve_details) && ot.cve_details.length) {
+      cvesHtml = `
+        <div class="reader-cve-list">
+          ${ot.cve_details
+            .map((cd) => {
+              const scoreTag =
+                cd.cvss_score !== null && cd.cvss_score !== undefined
+                  ? `<span class="tag-72h">CVSS ${Number(cd.cvss_score).toFixed(1)}</span>`
+                  : "";
+              return `
+                <div class="reader-cve-card">
+                  <div class="reader-cve-head">
+                    <a class="cve-chip" href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cd.cve)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cd.cve)} ↗</a>
+                    ${scoreTag}
+                  </div>
+                  ${cd.description ? `<p class="reader-cve-desc">${escapeHtml(cd.description)}</p>` : ""}
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+    } else if (Array.isArray(ot.cves) && ot.cves.length) {
+      cvesHtml = `
+        <div class="ot-badges">
+          ${ot.cves
+            .map(
+              (cve) =>
+                `<a class="cve-chip" href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cve)} ↗</a>`
+            )
+            .join("")}
+        </div>
+      `;
+    }
+
+    const mitList = Array.isArray(ot.mitigations_list) && ot.mitigations_list.length
+      ? ot.mitigations_list
+      : ot.mitigations
+        ? [ot.mitigations]
+        : [];
+    const mitHtml = mitList.length
+      ? `
+        <div class="reader-mitigations">
+          <h4>Mitigazioni e azioni consigliate</h4>
+          <ul>
+            ${mitList.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}
+          </ul>
+        </div>
+      `
+      : "";
+
+    if (!badges.length && !metaRows.length && !cvesHtml && !mitHtml) return "";
+
+    return `
+      <section class="reader-ot-box" aria-label="Scheda tecnica Cybersecurity OT/ICS">
+        <h3 class="reader-subhead">Scheda tecnica OT/ICS</h3>
+        ${badges.length ? `<div class="ot-badges">${badges.join("")}</div>` : ""}
+        ${metaRows.length ? `<div class="ot-grid">${metaRows.join("")}</div>` : ""}
+        ${cvesHtml}
+        ${mitHtml}
+      </section>
+    `;
+  }
+
+  function openArticleReader(articleId) {
+    const item = state.itemsById.get(articleId);
+    if (!item) return;
+
+    state.openArticleId = articleId;
+    const meta = CATEGORY_META[item.category] || { name: item.category, accent: "slate" };
+    els.readerTopOriginal.href = item.url;
+
+    const paragraphs = Array.isArray(item.detail_paragraphs) && item.detail_paragraphs.length
+      ? item.detail_paragraphs
+      : [item.summary];
+    const keyPoints = Array.isArray(item.key_points) ? item.key_points : [];
+    const readMin = Number(item.reading_minutes || 1);
+
+    const bylineParts = [item.source_name];
+    if (item.author && item.author.toLowerCase() !== item.source_name.toLowerCase()) {
+      bylineParts.push(`di ${item.author}`);
+    }
+    bylineParts.push(formatFullDateTime(item.published_at));
+    bylineParts.push(`~${readMin} min di lettura`);
+
+    const keyPointsHtml = keyPoints.length
+      ? `
+        <section class="reader-keypoints" aria-label="Punti chiave">
+          <h3 class="reader-subhead">Punti chiave</h3>
+          <ul>
+            ${keyPoints.map((pt) => `<li>${escapeHtml(pt)}</li>`).join("")}
+          </ul>
+        </section>
+      `
+      : "";
+
+    const excerptNotice = item.is_excerpt_only
+      ? `
+        <div class="reader-excerpt-note">
+          Questa fonte pubblica solo l'estratto iniziale nei feed pubblici. Usa il pulsante qui sotto per leggere l'articolo integrale su <strong>${escapeHtml(item.source_name)}</strong>.
+        </div>
+      `
+      : "";
+
+    els.readerBody.className = `reader-article accent-${meta.accent}${state.readerLarge ? " reader-large" : ""}`;
+    els.readerBody.innerHTML = `
+      <div class="reader-meta-top">
+        <span class="cat-tag">${escapeHtml(meta.name)}</span>
+        ${item.extended_72h ? `<span class="tag-72h">Finestra 72h</span>` : ""}
+        ${item.from_cache_fallback ? `<span class="tag-72h">Cache salvata</span>` : ""}
+      </div>
+
+      <h2 id="reader-title" class="reader-headline">${escapeHtml(item.title)}</h2>
+      <p class="reader-byline">${escapeHtml(bylineParts.join(" · "))}</p>
+
+      <div class="why-box reader-why">
+        <span class="why-label">Perché è importante</span>
+        ${escapeHtml(item.why_it_matters)}
+      </div>
+
+      ${keyPointsHtml}
+
+      ${item.category === "ot_ics" ? renderReaderOtSection(item.ot) : ""}
+
+      <section class="reader-content" aria-label="Approfondimento in italiano">
+        <h3 class="reader-subhead">Approfondimento in italiano</h3>
+        ${paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}
+        ${excerptNotice}
+      </section>
+
+      <div class="reader-cta-block">
+        <a class="btn-primary reader-cta-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
+          Apri l'articolo originale su ${escapeHtml(item.source_name)}
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 17 17 7"></path>
+            <path d="M7 7h10v10"></path>
+          </svg>
+        </a>
+        <button id="reader-bottom-back" type="button" class="reader-secondary-btn">Torna alla rassegna</button>
+      </div>
+    `;
+
+    const bottomBack = document.getElementById("reader-bottom-back");
+    if (bottomBack) {
+      bottomBack.addEventListener("click", () => closeArticleReader(true));
+    }
+
+    els.articleReader.classList.remove("hidden");
+    els.readerScroll.scrollTop = 0;
+    document.body.classList.add("no-scroll");
+
+    if (window.location.hash !== `#art-${articleId}`) {
+      history.pushState({ articleId }, "", `#art-${articleId}`);
+    }
+  }
+
+  function closeArticleReader(syncHistory = true) {
+    if (!state.openArticleId && els.articleReader.classList.contains("hidden")) return;
+    state.openArticleId = null;
+    els.articleReader.classList.add("hidden");
+    document.body.classList.remove("no-scroll");
+    if (syncHistory && window.location.hash.startsWith("#art-")) {
+      history.back();
+    }
+  }
+
+  /* ---------------------------------------------------------
+     FEED RENDERING
      --------------------------------------------------------- */
   function renderFilters(briefing) {
     const cats = briefing.categories || [];
@@ -313,49 +528,31 @@
   function renderOtPanel(ot) {
     if (!ot) return "";
     const badges = [];
-
     if (ot.cvss_score !== null && ot.cvss_score !== undefined) {
       const sev = SEVERITY_IT[(ot.cvss_severity || "").toUpperCase()] || { label: "CVSS", cls: "cvss-medium" };
-      badges.push(
-        `<span class="cvss-pill ${sev.cls}">CVSS ${Number(ot.cvss_score).toFixed(1)} · ${sev.label}</span>`
-      );
+      badges.push(`<span class="cvss-pill ${sev.cls}">CVSS ${Number(ot.cvss_score).toFixed(1)} · ${sev.label}</span>`);
     }
-
     if (ot.kev) {
       badges.push(`<span class="kev-pill">CISA KEV · Sfruttata</span>`);
     }
-
     if (ot.advisory_id) {
       badges.push(`<span class="cve-chip">${escapeHtml(ot.advisory_id)}</span>`);
     }
-
     if (Array.isArray(ot.cves) && ot.cves.length > 0) {
       ot.cves.forEach((cve) => {
-        const safeCve = escapeHtml(cve);
         badges.push(
-          `<a class="cve-chip" href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}" target="_blank" rel="noopener noreferrer">${safeCve} ↗</a>`
+          `<a class="cve-chip" data-stop-card="1" href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cve)} ↗</a>`
         );
       });
     }
 
     const rows = [];
     if (Array.isArray(ot.vendors) && ot.vendors.length > 0) {
-      rows.push(`
-        <div class="ot-row">
-          <span class="ot-key">Vendor:</span>
-          <span class="ot-val">${escapeHtml(ot.vendors.join(", "))}</span>
-        </div>
-      `);
+      rows.push(`<div class="ot-row"><span class="ot-key">Vendor:</span><span class="ot-val">${escapeHtml(ot.vendors.join(", "))}</span></div>`);
     }
     if (Array.isArray(ot.products) && ot.products.length > 0) {
-      rows.push(`
-        <div class="ot-row">
-          <span class="ot-key">Prodotti:</span>
-          <span class="ot-val">${escapeHtml(ot.products.join(", "))}</span>
-        </div>
-      `);
+      rows.push(`<div class="ot-row"><span class="ot-key">Prodotti:</span><span class="ot-val">${escapeHtml(ot.products.join(", "))}</span></div>`);
     }
-
     const mitigationHtml = ot.mitigations
       ? `<div class="ot-mitigation"><strong>Mitigazioni:</strong> ${escapeHtml(ot.mitigations)}</div>`
       : "";
@@ -377,9 +574,11 @@
     const dateLabel = formatStoryDate(item);
     const extBadge = item.extended_72h ? `<span class="tag-72h">72h</span>` : "";
     const cacheBadge = item.from_cache_fallback ? `<span class="tag-72h">Cache</span>` : "";
+    const paraCount = Array.isArray(item.detail_paragraphs) ? item.detail_paragraphs.length : 1;
+    const readCue = paraCount > 1 ? `Approfondisci (${item.reading_minutes || 2} min)` : "Approfondisci";
 
     return `
-      <article class="story-card ${isTop ? "top-story" : ""} accent-${meta.accent}">
+      <article class="story-card ${isTop ? "top-story" : ""} accent-${meta.accent}" data-article-id="${escapeHtml(item.id)}" role="button" tabindex="0" aria-label="Apri approfondimento: ${escapeHtml(item.title)}">
         <div class="story-meta-row">
           <div class="story-meta-left">
             ${isTop ? `<span class="rank-num">0${opts.topRank}</span>` : ""}
@@ -390,9 +589,7 @@
           <time class="story-time" datetime="${escapeHtml(item.published_at)}">${escapeHtml(dateLabel)}</time>
         </div>
 
-        <h3 class="story-title">
-          <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a>
-        </h3>
+        <h3 class="story-title">${escapeHtml(item.title)}</h3>
 
         <p class="story-summary">${escapeHtml(item.summary)}</p>
 
@@ -405,13 +602,17 @@
 
         <div class="story-footer">
           <span class="story-source">${escapeHtml(item.source_name)}</span>
-          <a class="story-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
-            Articolo originale
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M7 17 17 7"></path>
-              <path d="M7 7h10v10"></path>
-            </svg>
-          </a>
+          <div class="story-footer-actions">
+            <span class="story-read-more">
+              ${escapeHtml(readCue)}
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </span>
+            <a class="story-orig-mini" data-stop-card="1" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" aria-label="Apri articolo originale su ${escapeHtml(item.source_name)}">
+              Originale ↗
+            </a>
+          </div>
         </div>
       </article>
     `;
@@ -443,6 +644,21 @@
         `;
       })
       .join("");
+  }
+
+  function bindCardInteractions() {
+    els.feedMain.querySelectorAll("[data-stop-card]").forEach((el) => {
+      el.addEventListener("click", (e) => e.stopPropagation());
+    });
+    els.feedMain.querySelectorAll(".story-card[data-article-id]").forEach((card) => {
+      card.addEventListener("click", () => openArticleReader(card.dataset.articleId));
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openArticleReader(card.dataset.articleId);
+        }
+      });
+    });
   }
 
   function renderBriefing() {
@@ -511,6 +727,7 @@
     });
 
     els.feedMain.innerHTML = sections.join("");
+    bindCardInteractions();
     renderSourceStatuses(b.source_statuses || []);
   }
 
@@ -526,22 +743,15 @@
       const prevTs = state.briefing ? state.briefing.updated_at : null;
       const fresh = await fetchAndDecryptBriefing(state.passphrase);
       state.briefing = fresh;
+      indexItems(fresh);
       els.mastheadDate.textContent = formatMastheadDate();
       renderBriefing();
       if (showFeedback) {
-        if (prevTs && fresh.updated_at === prevTs) {
-          showToast("Già aggiornata all'ultima edizione");
-        } else {
-          showToast("Rassegna aggiornata");
-        }
+        showToast(prevTs && fresh.updated_at === prevTs ? "Già aggiornata all'ultima edizione" : "Rassegna aggiornata");
       }
     } catch (err) {
-      if (showFeedback) {
-        showToast(err.message || "Errore durante il controllo");
-      }
-      if (err.message === "Chiave di accesso non valida.") {
-        lockNow(true);
-      }
+      if (showFeedback) showToast(err.message || "Errore durante il controllo");
+      if (err.message === "Chiave di accesso non valida.") lockNow(true);
     } finally {
       state.reloading = false;
       els.refreshBtn.classList.remove("spinning");
@@ -596,6 +806,26 @@
     if (e.target === els.settingsSheet) els.settingsSheet.classList.add("hidden");
   });
 
+  els.readerBackBtn.addEventListener("click", () => closeArticleReader(true));
+  els.readerFontBtn.addEventListener("click", () => {
+    state.readerLarge = !state.readerLarge;
+    localStorage.setItem(READER_FONT_KEY, state.readerLarge ? "1" : "0");
+    applyReaderFont();
+  });
+
+  window.addEventListener("popstate", () => {
+    if (state.openArticleId && !window.location.hash.startsWith("#art-")) {
+      closeArticleReader(false);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.openArticleId) closeArticleReader(true);
+      else if (!els.settingsSheet.classList.contains("hidden")) els.settingsSheet.classList.add("hidden");
+    }
+  });
+
   els.themeButtons.forEach((btn) => {
     btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
   });
@@ -609,10 +839,11 @@
   });
 
   /* ---------------------------------------------------------
-     BOOTSTRAP (AUTO-UNLOCK ONLY IF USER OPTED IN ON DEVICE)
+     BOOTSTRAP
      --------------------------------------------------------- */
   async function init() {
     applyTheme();
+    applyReaderFont();
     const savedPass = sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(PERSIST_KEY);
     if (!savedPass) {
       els.loginPassword.focus();

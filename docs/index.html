@@ -131,6 +131,33 @@
     </footer>
   </div>
 
+  <!-- FULL-SCREEN ITALIAN ARTICLE READER -->
+  <div id="article-reader" class="reader-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="reader-title">
+    <div class="reader-topbar">
+      <button id="reader-back-btn" type="button" class="reader-back-btn" aria-label="Torna alla rassegna">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="15 18 9 12 15 6"></polyline>
+        </svg>
+        <span>Indietro</span>
+      </button>
+
+      <div class="reader-topbar-actions">
+        <button id="reader-font-btn" type="button" class="icon-btn" title="Cambia dimensione testo" aria-label="Cambia dimensione testo">Aa</button>
+        <a id="reader-top-original" class="icon-btn reader-orig-btn" href="#" target="_blank" rel="noopener noreferrer">
+          <span>Originale</span>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 17 17 7"></path>
+            <path d="M7 7h10v10"></path>
+          </svg>
+        </a>
+      </div>
+    </div>
+
+    <div id="reader-scroll" class="reader-scroll">
+      <article id="reader-body" class="reader-article"></article>
+    </div>
+  </div>
+
   <!-- SETTINGS & SOURCE HEALTH SHEET -->
   <div id="settings-sheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
     <div class="sheet-panel">
