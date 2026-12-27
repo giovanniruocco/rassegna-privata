@@ -1,0 +1,630 @@
+/* Rassegna Privata — Client-side Web Crypto AES-256-GCM Decryption & Editorial UI */
+
+(function () {
+  "use strict";
+
+  const SESSION_KEY = "rassegna_pass_session";
+  const PERSIST_KEY = "rassegna_pass_device";
+  const THEME_KEY = "rassegna_theme";
+
+  const state = {
+    passphrase: null,
+    briefing: null,
+    activeCategory: "all",
+    refreshTimer: null,
+    reloading: false,
+    toastTimeout: null,
+  };
+
+  const els = {
+    lockScreen: document.getElementById("lock-screen"),
+    loginForm: document.getElementById("login-form"),
+    loginPassword: document.getElementById("login-password"),
+    rememberDevice: document.getElementById("remember-device"),
+    togglePwVis: document.getElementById("toggle-password-vis"),
+    loginSubmit: document.getElementById("login-submit"),
+    loginError: document.getElementById("login-error"),
+
+    appShell: document.getElementById("app-shell"),
+    mastheadDate: document.getElementById("masthead-date"),
+    refreshBtn: document.getElementById("refresh-btn"),
+    headerUpdatedTime: document.getElementById("header-updated-time"),
+    settingsBtn: document.getElementById("settings-btn"),
+    filterScroll: document.getElementById("filter-scroll"),
+    cacheBanner: document.getElementById("cache-banner"),
+    cacheBannerText: document.getElementById("cache-banner-text"),
+    openSourcesBanner: document.getElementById("open-sources-from-banner"),
+    feedMain: document.getElementById("feed-main"),
+    footerUpdated: document.getElementById("footer-updated"),
+    footerCadence: document.getElementById("footer-cadence"),
+    footerSourcesSummary: document.getElementById("footer-sources-summary"),
+    footerSourcesBtn: document.getElementById("footer-sources-btn"),
+
+    settingsSheet: document.getElementById("settings-sheet"),
+    closeSheetBtn: document.getElementById("close-sheet-btn"),
+    themeButtons: Array.from(document.querySelectorAll("[data-theme-choice]")),
+    sourcesList: document.getElementById("sources-list"),
+    lockNowBtn: document.getElementById("lock-now-btn"),
+    toastBar: document.getElementById("toast-bar"),
+  };
+
+  const CATEGORY_META = {
+    informatica: { name: "Informatica", short: "Informatica", accent: "blue" },
+    ot_ics: { name: "Cybersecurity OT/ICS", short: "OT / ICS", accent: "red" },
+    ia: { name: "Intelligenza artificiale", short: "IA", accent: "emerald" },
+    finanza: { name: "Finanza", short: "Finanza", accent: "amber" },
+    attualita: { name: "Attualità", short: "Attualità", accent: "slate" },
+    xbox: { name: "Xbox", short: "Xbox", accent: "xbox" },
+  };
+
+  const SEVERITY_IT = {
+    CRITICAL: { label: "Critica", cls: "cvss-critical" },
+    HIGH: { label: "Alta", cls: "cvss-high" },
+    MEDIUM: { label: "Media", cls: "cvss-medium" },
+    LOW: { label: "Bassa", cls: "cvss-low" },
+  };
+
+  /* ---------------------------------------------------------
+     WEB CRYPTO AES-256-GCM + PBKDF2-SHA256 DECRYPTION
+     --------------------------------------------------------- */
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  async function decryptEnvelope(envelope, passphrase) {
+    if (!window.crypto || !window.crypto.subtle) {
+      throw new Error("Il browser richiede HTTPS per la decifratura locale AES-256.");
+    }
+    const enc = new TextEncoder();
+    const salt = base64ToBytes(envelope.salt);
+    const iv = base64ToBytes(envelope.iv);
+    const ct = base64ToBytes(envelope.ct);
+    const iterations = Number(envelope.iter || 310000);
+
+    const keyMaterial = await window.crypto.subtle.importKey(
+      "raw",
+      enc.encode(passphrase),
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+
+    const aesKey = await window.crypto.subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        salt,
+        iterations,
+        hash: "SHA-256",
+      },
+      keyMaterial,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"]
+    );
+
+    try {
+      const plainBuf = await window.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv },
+        aesKey,
+        ct
+      );
+      const jsonText = new TextDecoder().decode(plainBuf);
+      return JSON.parse(jsonText);
+    } catch (_err) {
+      throw new Error("Chiave di accesso non valida.");
+    }
+  }
+
+  async function fetchAndDecryptBriefing(passphrase) {
+    const url = `./briefing.enc.json?t=${Date.now()}`;
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) {
+      throw new Error("Archivio cifrato non ancora disponibile. Riprova tra un minuto.");
+    }
+    const envelope = await res.json();
+    return decryptEnvelope(envelope, passphrase);
+  }
+
+  /* ---------------------------------------------------------
+     THEME & TOAST HELPERS
+     --------------------------------------------------------- */
+  function applyTheme(choice) {
+    const val = choice || localStorage.getItem(THEME_KEY) || "auto";
+    if (val === "auto") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", val);
+    }
+    localStorage.setItem(THEME_KEY, val);
+    els.themeButtons.forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.themeChoice === val);
+    });
+  }
+
+  function showToast(msg) {
+    els.toastBar.textContent = msg;
+    els.toastBar.classList.remove("hidden");
+    if (state.toastTimeout) clearTimeout(state.toastTimeout);
+    state.toastTimeout = setTimeout(() => {
+      els.toastBar.classList.add("hidden");
+    }, 2800);
+  }
+
+  /* ---------------------------------------------------------
+     FORMATTING (ITALIAN LOCALE)
+     --------------------------------------------------------- */
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatMastheadDate() {
+    return new Intl.DateTimeFormat("it-IT", {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }).format(new Date());
+  }
+
+  function formatClock(iso) {
+    if (!iso) return "--:--";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "--:--";
+    return new Intl.DateTimeFormat("it-IT", {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+  }
+
+  function formatFullDateTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "—";
+    return new Intl.DateTimeFormat("it-IT", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+  }
+
+  function formatStoryDate(item) {
+    const d = new Date(item.published_at);
+    if (Number.isNaN(d.getTime())) return "";
+    const ageH = Math.max(0, (Date.now() - d.getTime()) / 3600000);
+    const timeStr = new Intl.DateTimeFormat("it-IT", {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+
+    if (item.extended_72h || ageH > 24) {
+      const dayStr = new Intl.DateTimeFormat("it-IT", {
+        day: "numeric",
+        month: "short",
+      }).format(d);
+      return `${dayStr} · ${timeStr}`;
+    }
+
+    if (ageH < 1) {
+      const mins = Math.max(1, Math.round(ageH * 60));
+      return `${mins} min fa · ${timeStr}`;
+    }
+    return `${Math.round(ageH)}h fa · ${timeStr}`;
+  }
+
+  /* ---------------------------------------------------------
+     VIEW SWITCHING & LOCKING
+     --------------------------------------------------------- */
+  function lockNow(clearSaved = true) {
+    state.passphrase = null;
+    state.briefing = null;
+    if (state.refreshTimer) {
+      clearInterval(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    sessionStorage.removeItem(SESSION_KEY);
+    if (clearSaved) {
+      localStorage.removeItem(PERSIST_KEY);
+    }
+    els.feedMain.innerHTML = "";
+    els.sourcesList.innerHTML = "";
+    els.appShell.classList.add("hidden");
+    els.settingsSheet.classList.add("hidden");
+    els.lockScreen.classList.remove("hidden");
+    els.loginPassword.value = "";
+    els.loginError.textContent = "";
+    setTimeout(() => els.loginPassword.focus(), 60);
+  }
+
+  function unlockView(passphrase, briefing, rememberOnDevice) {
+    state.passphrase = passphrase;
+    state.briefing = briefing;
+    sessionStorage.setItem(SESSION_KEY, passphrase);
+    if (rememberOnDevice) {
+      localStorage.setItem(PERSIST_KEY, passphrase);
+    }
+    els.lockScreen.classList.add("hidden");
+    els.appShell.classList.remove("hidden");
+    els.mastheadDate.textContent = formatMastheadDate();
+    renderBriefing();
+    startAutoPolling();
+  }
+
+  /* ---------------------------------------------------------
+     RENDERING
+     --------------------------------------------------------- */
+  function renderFilters(briefing) {
+    const cats = briefing.categories || [];
+    const totalCount = cats.reduce((acc, c) => acc + (c.count || 0), 0);
+
+    const pills = [
+      `
+      <button
+        type="button"
+        role="tab"
+        aria-selected="${state.activeCategory === "all"}"
+        class="filter-pill ${state.activeCategory === "all" ? "active" : ""}"
+        data-filter="all"
+      >
+        <span>Tutte</span>
+        <span class="pill-count">${totalCount}</span>
+      </button>
+      `,
+    ];
+
+    cats.forEach((cat) => {
+      const isActive = state.activeCategory === cat.id;
+      pills.push(`
+        <button
+          type="button"
+          role="tab"
+          aria-selected="${isActive}"
+          class="filter-pill ${isActive ? "active" : ""}"
+          data-filter="${escapeHtml(cat.id)}"
+        >
+          <span class="dot accent-${escapeHtml(cat.accent)}"></span>
+          <span>${escapeHtml(cat.short_name || cat.name)}</span>
+          <span class="pill-count">${cat.count}</span>
+        </button>
+      `);
+    });
+
+    els.filterScroll.innerHTML = pills.join("");
+    els.filterScroll.querySelectorAll("[data-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeCategory = btn.dataset.filter;
+        renderBriefing();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+    });
+  }
+
+  function renderOtPanel(ot) {
+    if (!ot) return "";
+    const badges = [];
+
+    if (ot.cvss_score !== null && ot.cvss_score !== undefined) {
+      const sev = SEVERITY_IT[(ot.cvss_severity || "").toUpperCase()] || { label: "CVSS", cls: "cvss-medium" };
+      badges.push(
+        `<span class="cvss-pill ${sev.cls}">CVSS ${Number(ot.cvss_score).toFixed(1)} · ${sev.label}</span>`
+      );
+    }
+
+    if (ot.kev) {
+      badges.push(`<span class="kev-pill">CISA KEV · Sfruttata</span>`);
+    }
+
+    if (ot.advisory_id) {
+      badges.push(`<span class="cve-chip">${escapeHtml(ot.advisory_id)}</span>`);
+    }
+
+    if (Array.isArray(ot.cves) && ot.cves.length > 0) {
+      ot.cves.forEach((cve) => {
+        const safeCve = escapeHtml(cve);
+        badges.push(
+          `<a class="cve-chip" href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}" target="_blank" rel="noopener noreferrer">${safeCve} ↗</a>`
+        );
+      });
+    }
+
+    const rows = [];
+    if (Array.isArray(ot.vendors) && ot.vendors.length > 0) {
+      rows.push(`
+        <div class="ot-row">
+          <span class="ot-key">Vendor:</span>
+          <span class="ot-val">${escapeHtml(ot.vendors.join(", "))}</span>
+        </div>
+      `);
+    }
+    if (Array.isArray(ot.products) && ot.products.length > 0) {
+      rows.push(`
+        <div class="ot-row">
+          <span class="ot-key">Prodotti:</span>
+          <span class="ot-val">${escapeHtml(ot.products.join(", "))}</span>
+        </div>
+      `);
+    }
+
+    const mitigationHtml = ot.mitigations
+      ? `<div class="ot-mitigation"><strong>Mitigazioni:</strong> ${escapeHtml(ot.mitigations)}</div>`
+      : "";
+
+    if (!badges.length && !rows.length && !mitigationHtml) return "";
+
+    return `
+      <div class="ot-panel" aria-label="Dettagli tecnici Cybersecurity OT/ICS">
+        ${badges.length ? `<div class="ot-badges">${badges.join("")}</div>` : ""}
+        ${rows.length ? `<div class="ot-grid">${rows.join("")}</div>` : ""}
+        ${mitigationHtml}
+      </div>
+    `;
+  }
+
+  function renderStoryCard(item, opts = {}) {
+    const meta = CATEGORY_META[item.category] || { name: item.category, accent: "slate" };
+    const isTop = Boolean(opts.topRank);
+    const dateLabel = formatStoryDate(item);
+    const extBadge = item.extended_72h ? `<span class="tag-72h">72h</span>` : "";
+    const cacheBadge = item.from_cache_fallback ? `<span class="tag-72h">Cache</span>` : "";
+
+    return `
+      <article class="story-card ${isTop ? "top-story" : ""} accent-${meta.accent}">
+        <div class="story-meta-row">
+          <div class="story-meta-left">
+            ${isTop ? `<span class="rank-num">0${opts.topRank}</span>` : ""}
+            <span class="cat-tag">${escapeHtml(meta.name)}</span>
+            ${extBadge}
+            ${cacheBadge}
+          </div>
+          <time class="story-time" datetime="${escapeHtml(item.published_at)}">${escapeHtml(dateLabel)}</time>
+        </div>
+
+        <h3 class="story-title">
+          <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a>
+        </h3>
+
+        <p class="story-summary">${escapeHtml(item.summary)}</p>
+
+        <div class="why-box">
+          <span class="why-label">Perché è importante</span>
+          ${escapeHtml(item.why_it_matters)}
+        </div>
+
+        ${item.category === "ot_ics" ? renderOtPanel(item.ot) : ""}
+
+        <div class="story-footer">
+          <span class="story-source">${escapeHtml(item.source_name)}</span>
+          <a class="story-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
+            Articolo originale
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7"></path>
+              <path d="M7 7h10v10"></path>
+            </svg>
+          </a>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderSourceStatuses(statuses) {
+    if (!statuses.length) {
+      els.sourcesList.innerHTML = `<div class="helper-text">Nessun dato disponibile.</div>`;
+      return;
+    }
+    const labelMap = {
+      ok: "Attiva",
+      cached_fallback: "Cache salvata",
+      error: "Non raggiungibile",
+    };
+    els.sourcesList.innerHTML = statuses
+      .map((s) => {
+        const catName = (CATEGORY_META[s.category] || {}).short || s.category;
+        const ts = s.last_success_at ? formatClock(s.last_success_at) : "—";
+        const lbl = labelMap[s.status] || s.status;
+        return `
+          <div class="source-item">
+            <div>
+              <div class="source-item-name">${escapeHtml(s.source_name)}</div>
+              <div class="source-item-sub">${escapeHtml(catName)} · Ultimo sync ${escapeHtml(ts)} · ${s.cached_count} elementi</div>
+            </div>
+            <span class="status-pill status-${escapeHtml(s.status)}">${escapeHtml(lbl)}</span>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderBriefing() {
+    const b = state.briefing;
+    if (!b) return;
+
+    renderFilters(b);
+
+    els.headerUpdatedTime.textContent = formatClock(b.updated_at);
+    els.footerUpdated.textContent = `Ultimo aggiornamento: ${formatFullDateTime(b.updated_at)}`;
+    els.footerCadence.textContent = `Aggiornamento automatico ogni ${b.refresh_interval_minutes || 30} min`;
+
+    const stats = b.fetch_stats || {};
+    const fallbackCount = Number(stats.fallback_sources || 0);
+    const totalSources = Number(stats.total_sources || 0);
+    const okSources = Number(stats.ok_sources || 0);
+
+    if (fallbackCount > 0) {
+      els.cacheBanner.classList.remove("hidden");
+      els.cacheBannerText.textContent = `${fallbackCount} ${fallbackCount === 1 ? "fonte non ha risposto" : "fonti non hanno risposto"}: mostrati gli ultimi dati salvati in cache.`;
+      els.footerSourcesSummary.textContent = `${okSources}/${totalSources} fonti attive · ${fallbackCount} da cache`;
+    } else {
+      els.cacheBanner.classList.add("hidden");
+      els.footerSourcesSummary.textContent = `${okSources}/${totalSources} fonti attive${b.ai_enhanced ? " · Analisi AI attiva" : ""}`;
+    }
+
+    const sections = [];
+
+    if (state.activeCategory === "all" && Array.isArray(b.top_stories) && b.top_stories.length > 0) {
+      const topCards = b.top_stories.map((item, idx) => renderStoryCard(item, { topRank: idx + 1 })).join("");
+      sections.push(`
+        <section aria-labelledby="top-stories-heading">
+          <div class="section-header">
+            <h2 id="top-stories-heading" class="section-heading">Le 3 notizie principali</h2>
+            <span class="section-meta">Per importanza</span>
+          </div>
+          <div class="story-list">${topCards}</div>
+        </section>
+      `);
+    }
+
+    const catsToShow =
+      state.activeCategory === "all"
+        ? b.categories || []
+        : (b.categories || []).filter((c) => c.id === state.activeCategory);
+
+    catsToShow.forEach((cat) => {
+      const windowTag = cat.window_hours > 24 ? "Esteso 72h" : "Ultime 24h";
+      const cardsHtml =
+        cat.items && cat.items.length > 0
+          ? `<div class="story-list">${cat.items.map((it) => renderStoryCard(it)).join("")}</div>`
+          : `<div class="empty-note">Nessuna notizia verificata nelle ultime 72 ore dalle fonti preferite per ${escapeHtml(cat.name)}.</div>`;
+
+      sections.push(`
+        <section class="accent-${escapeHtml(cat.accent)}" aria-labelledby="cat-h-${escapeHtml(cat.id)}">
+          <div class="section-header">
+            <h2 id="cat-h-${escapeHtml(cat.id)}" class="section-heading">
+              <span class="section-dot" aria-hidden="true"></span>
+              ${escapeHtml(cat.name)}
+            </h2>
+            <span class="window-badge">${windowTag} · ${cat.count}</span>
+          </div>
+          ${cardsHtml}
+        </section>
+      `);
+    });
+
+    els.feedMain.innerHTML = sections.join("");
+    renderSourceStatuses(b.source_statuses || []);
+  }
+
+  /* ---------------------------------------------------------
+     RELOAD & AUTO-POLLING
+     --------------------------------------------------------- */
+  async function reloadLatest(showFeedback = false) {
+    if (!state.passphrase || state.reloading) return;
+    state.reloading = true;
+    els.refreshBtn.classList.add("spinning");
+    els.refreshBtn.disabled = true;
+    try {
+      const prevTs = state.briefing ? state.briefing.updated_at : null;
+      const fresh = await fetchAndDecryptBriefing(state.passphrase);
+      state.briefing = fresh;
+      els.mastheadDate.textContent = formatMastheadDate();
+      renderBriefing();
+      if (showFeedback) {
+        if (prevTs && fresh.updated_at === prevTs) {
+          showToast("Già aggiornata all'ultima edizione");
+        } else {
+          showToast("Rassegna aggiornata");
+        }
+      }
+    } catch (err) {
+      if (showFeedback) {
+        showToast(err.message || "Errore durante il controllo");
+      }
+      if (err.message === "Chiave di accesso non valida.") {
+        lockNow(true);
+      }
+    } finally {
+      state.reloading = false;
+      els.refreshBtn.classList.remove("spinning");
+      els.refreshBtn.disabled = false;
+    }
+  }
+
+  function startAutoPolling() {
+    if (state.refreshTimer) clearInterval(state.refreshTimer);
+    state.refreshTimer = setInterval(() => {
+      if (state.passphrase && document.visibilityState === "visible") {
+        reloadLatest(false);
+      }
+    }, 10 * 60 * 1000);
+  }
+
+  /* ---------------------------------------------------------
+     EVENTS
+     --------------------------------------------------------- */
+  els.togglePwVis.addEventListener("click", () => {
+    els.loginPassword.type = els.loginPassword.type === "password" ? "text" : "password";
+  });
+
+  els.loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const pass = els.loginPassword.value.trim();
+    if (!pass) {
+      els.loginError.textContent = "Inserisci la tua chiave di accesso.";
+      return;
+    }
+    els.loginSubmit.disabled = true;
+    els.loginSubmit.textContent = "Decifratura in corso…";
+    els.loginError.textContent = "";
+    try {
+      const briefing = await fetchAndDecryptBriefing(pass);
+      unlockView(pass, briefing, els.rememberDevice.checked);
+    } catch (err) {
+      els.loginError.textContent = err.message || "Chiave di accesso non valida.";
+      els.loginPassword.select();
+    } finally {
+      els.loginSubmit.disabled = false;
+      els.loginSubmit.textContent = "Decifra e apri";
+    }
+  });
+
+  els.refreshBtn.addEventListener("click", () => reloadLatest(true));
+  els.settingsBtn.addEventListener("click", () => els.settingsSheet.classList.remove("hidden"));
+  els.footerSourcesBtn.addEventListener("click", () => els.settingsSheet.classList.remove("hidden"));
+  els.openSourcesBanner.addEventListener("click", () => els.settingsSheet.classList.remove("hidden"));
+  els.closeSheetBtn.addEventListener("click", () => els.settingsSheet.classList.add("hidden"));
+  els.settingsSheet.addEventListener("click", (e) => {
+    if (e.target === els.settingsSheet) els.settingsSheet.classList.add("hidden");
+  });
+
+  els.themeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+  });
+
+  els.lockNowBtn.addEventListener("click", () => lockNow(true));
+
+  document.addEventListener("visibilitychange", () => {
+    if (state.passphrase && document.visibilityState === "visible") {
+      reloadLatest(false);
+    }
+  });
+
+  /* ---------------------------------------------------------
+     BOOTSTRAP (AUTO-UNLOCK ONLY IF USER OPTED IN ON DEVICE)
+     --------------------------------------------------------- */
+  async function init() {
+    applyTheme();
+    const savedPass = sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(PERSIST_KEY);
+    if (!savedPass) {
+      els.loginPassword.focus();
+      return;
+    }
+    try {
+      const briefing = await fetchAndDecryptBriefing(savedPass);
+      unlockView(savedPass, briefing, Boolean(localStorage.getItem(PERSIST_KEY)));
+    } catch (_err) {
+      lockNow(true);
+    }
+  }
+
+  init();
+})();
