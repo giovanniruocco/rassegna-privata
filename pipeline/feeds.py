@@ -90,8 +90,9 @@ def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_c
     seen_prefixes: set[str] = set()
     total_chars = 0
 
-    for m in re.finditer(r"<(?:p|li)\b[^>]*>(.*?)</(?:p|li)>", cleaned_body, flags=re.IGNORECASE | re.DOTALL):
-        txt = clean_html(m.group(1))
+    for m in re.finditer(r"<p\b[^>]*>(.*?)</p>", cleaned_body, flags=re.IGNORECASE | re.DOTALL):
+        inner = m.group(1)
+        txt = clean_html(inner)
         if len(txt) < 55 or len(txt) > 950:
             continue
         if _BOILERPLATE_RE.search(txt):
@@ -99,6 +100,10 @@ def _extract_paras_from_fragment(fragment: str, max_paragraphs: int, max_total_c
         if txt.count("|") >= 3 or txt.startswith(("Image:", "Photo:", "Credit:", "Illustration:", "Meteo ")):
             continue
         if len(txt.split()) < 10:
+            continue
+        # Reject paragraphs that are just a linked headline ("Related / More news" cards).
+        link_text_len = sum(len(clean_html(a)) for a in re.findall(r"<a\b[^>]*>(.*?)</a>", inner, flags=re.IGNORECASE | re.DOTALL))
+        if link_text_len > len(txt) * 0.65:
             continue
         pref = txt[:55].lower()
         if pref in seen_prefixes:
