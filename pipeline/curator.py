@@ -92,25 +92,31 @@ _TECH_REJECT = re.compile(
 _OT_STRICT_KEEP = re.compile(
     r"\b("
     r"ics\b|ot\b|scada|plc\b|plcs\b|hmi\b|rtu\b|dcs\b|iiot|bms\b|"
-    r"modbus|dnp3|opc[- ]ua|bacnet|profinet|iec\s*61850|"
-    r"operational technology|industrial control|industrial cyber|sistemi industriali|reti industriali|"
-    r"infrastrutture critiche|critical infrastructure|"
-    r"icsa-|icsma-|dragos|claroty|team82|nozomi|xona\b|"
-    r"siemens|rockwell automation|allen-bradley|schneider electric|mitsubishi electric|"
-    r"honeywell|abb\b|emerson|yokogawa|omron|moxa|advantech|phoenix contact|wago|delta electronics|"
-    r"hitachi energy|johnson controls|ge vernova|aveva|beckhoff|"
-    r"power grid|energy grid|electric grid|substation|water utility|wastewater|pipeline|refinery|"
-    r"energy firms?|rete elettrica|centrale elettrica|a2a\b|enel\b|terna\b|snam\b"
+    r"modbus|dnp3|opc[- ]ua|bacnet|profinet|profibus|ethercat|iec\s*61850|iec\s*62443|"
+    r"operational technology|industrial control|industrial cyber|industrial automation|sistemi industriali|reti industriali|"
+    r"infrastrutture critiche|critical infrastructure|industrielle steuerung|"
+    r"icsa-|icsma-|sevd-|ssa-\d{5,}|vde-\d{4}-|dragos|claroty|team82|nozomi|waterfall security|xona\b|"
+    r"siemens|simatic|scalance|ruggedcom|rockwell automation|allen-bradley|factorytalk|"
+    r"schneider electric|ecostruxure|modicon|triconex|mitsubishi electric|melsec|"
+    r"honeywell|relion|emerson|yokogawa|omron|moxa|advantech|phoenix contact|wago|delta electronics|"
+    r"hitachi energy|johnson controls|ge vernova|beckhoff|twincat|codesys|pilz\b|festo\b|pepperl|"
+    r"endress|hima\b|janitza|turck\b|weidm[uü]ller|unitronics|inductive automation|eaton\b|sma solar|"
+    r"power grid|energy grid|electric grid|grid operator|substation|water utility|water treatment|wastewater|"
+    r"pipeline|refinery|manufacturing plant|industrial plant|energy firms?|energy company|"
+    r"rete elettrica|centrale elettrica|operatore energetico|stromnetz|energieversorger|a2a\b|enel\b|terna\b|snam\b|kelag\b"
     r")\b",
     re.IGNORECASE,
 )
+
+_OT_STRICT_KEEP_CS = re.compile(r"\b(AVEVA|SICK|ABB|B&R|ifm)\b")
 
 _OT_STRICT_REJECT = re.compile(
     r"\b("
     r"million dollar baby|hilary swank|baby|actor|actress|celebrity|"
     r"coinbase|crypto|bitcoin|nexi|credit card|cvv|skimmer|wordpress|scylladb|catdv|movable type|"
     r"vodafone|cellphone|rogers|kali linux|dora\b|banca d['’]italia|windows smb|rdma|leak site|"
-    r"bollette|lega:|sustainability tracker|esg\b|earnings|quarterly"
+    r"bollette|lega:|sustainability tracker|esg\b|earnings|quarterly|"
+    r"hospital it|orlando health|gps spoofing|passenger planes|british flights|payment firms|telecommunications"
     r")\b",
     re.IGNORECASE,
 )
@@ -218,8 +224,11 @@ def _passes_filters(item: dict[str, Any]) -> bool:
         if _TECH_REJECT.search(title) or not _TECH_KEEP.search(scope):
             return False
     elif tfilter == "ot_strict":
-        # Strict OT/ICS gate: reject non-OT IT/consumer/celebrity items and require genuine OT/ICS terms in title or full context.
-        if _OT_STRICT_REJECT.search(title) or not _OT_STRICT_KEEP.search(title if item.get("is_gnews") else combined):
+        # Strict OT/ICS gate: reject non-OT IT/consumer/celebrity items and require genuine OT/ICS terms.
+        ot_scope = title if item.get("is_gnews") else combined
+        if _OT_STRICT_REJECT.search(title) or not (
+            _OT_STRICT_KEEP.search(ot_scope) or _OT_STRICT_KEEP_CS.search(ot_scope)
+        ):
             return False
         # For broad queries, also ensure it is a cybersecurity/incident/vulnerability story (not an ESG/earnings blurb).
         if item.get("is_gnews") and not _OT_SECURITY_ACTION.search(title):
@@ -309,9 +318,13 @@ def _compute_importance(item: dict[str, Any], age_hours: float) -> float:
             score += float(ot["cvss_score"]) * 4.5
         if ot.get("cves"):
             score += 12.0
-        if re.search(r"\b(zero-day|0-day|actively exploited|ransomware|scada|plc|critical infrastructure|grid|energy|unauthenticated|missing authentication|rce|remote code execution|xona|a2a|siemens|rockwell|schneider)\b", text):
+        if re.search(
+            r"\b(zero-day|0-day|actively exploited|ransomware|scada|plc|critical infrastructure|grid|energy|"
+            r"unauthenticated|missing authentication|rce|remote code execution|xona|a2a|siemens|rockwell|schneider|abb|beckhoff|wago|phoenix contact)\b",
+            text,
+        ):
             score += 18.0
-        if re.search(r"\b(csirt|acn|cisa|dragos|claroty)\b", text):
+        if re.search(r"\b(csirt|acn|cisa|cert@vde|bsi|ncsc|dragos|claroty|nozomi|waterfall)\b", text):
             score += 12.0
     elif cat == "cybersecurity":
         ot = item.get("ot") or {}
@@ -434,7 +447,7 @@ def _mask_technical_tokens(text: str) -> tuple[str, list[str]]:
         return f"__TOK{idx}__"
 
     masked = re.sub(
-        r"\b(?:CVE-\d{4}-\d{4,7}|ICSA-\d{2}-\d{3}-\d{2}|ICSMA-\d{2}-\d{3}-\d{2}|CVSS|CISA KEV|Game Pass|Xbox Wire|Quick Resume|ScyllaDB|CatDV|BOD 26-04)\b",
+        r"\b(?:CVE-\d{4}-\d{4,7}|ICSA-\d{2}-\d{3}-\d{2}|ICSMA-\d{2}-\d{3}-\d{2}|SEVD-\d{4}-\d{3}-\d{2}|SSA-\d{5,7}|VDE-\d{4}-\d{3}|CVSS|CISA KEV|CERT@VDE|Game Pass|Xbox Wire|Quick Resume|ScyllaDB|CatDV|BOD 26-04)\b",
         _mask,
         text,
     )

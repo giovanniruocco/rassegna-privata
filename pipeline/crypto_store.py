@@ -160,6 +160,10 @@ class EncryptedStateStore:
             }
             return []
 
+    def prune_sources(self, active_source_ids: set[str]) -> None:
+        with self._lock:
+            self.sources = {k: v for k, v in self.sources.items() if k in active_source_ids}
+
     def get_source_statuses(self) -> list[dict[str, Any]]:
         with self._lock:
             out = []

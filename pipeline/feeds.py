@@ -37,6 +37,8 @@ DC_NS = "{http://purl.org/dc/elements/1.1/}"
 _CSAF_BASE = "https://raw.githubusercontent.com/cisagov/CSAF/develop/csaf_files/OT/white/"
 _KEV_LOCK = threading.Lock()
 _KEV_BY_CVE: dict[str, dict[str, Any]] = {}
+_RUN_HTTP_LOCK = threading.Lock()
+_RUN_HTTP_CACHE: dict[str, bytes] = {}
 
 _BOILERPLATE_RE = re.compile(
     r"(\bcookie\b|\bsubscribe\b|\bnewsletter\b|\bsign up\b|\bprivacy policy\b|\bterms of service\b|"
@@ -62,6 +64,17 @@ def _http_get(url: str, timeout: int = HTTP_TIMEOUT_SECONDS) -> bytes:
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+def _http_get_cached(url: str, timeout: int = HTTP_TIMEOUT_SECONDS) -> bytes:
+    with _RUN_HTTP_LOCK:
+        cached = _RUN_HTTP_CACHE.get(url)
+    if cached is not None:
+        return cached
+    data = _http_get(url, timeout=timeout)
+    with _RUN_HTTP_LOCK:
+        _RUN_HTTP_CACHE[url] = data
+    return data
 
 
 def clean_html(raw: str | None) -> str:
@@ -451,8 +464,126 @@ def _cvss_to_severity(score: float) -> str:
     return "LOW"
 
 
-def _fetch_cisa_csaf(source: dict[str, Any]) -> list[dict[str, Any]]:
-    raw_csv = _http_get(source["url"]).decode("utf-8", errors="replace")
+def _parse_csaf_document(
+    doc: dict[str, Any],
+    source: dict[str, Any],
+    fallback_dt: datetime,
+    fallback_url: str,
+) -> dict[str, Any]:
+    document = doc.get("document") or {}
+    tracking = document.get("tracking") or {}
+    advisory_id = (tracking.get("id") or "").strip()
+    title = (document.get("title") or advisory_id).strip()
+    release_dt = parse_datetime_utc(tracking.get("current_release_date")) or fallback_dt
+
+    url = ""
+    is_cisa = source.get("id") == "cisa_csaf_ot"
+    refs = document.get("references") or []
+    if is_cisa:
+        for ref in refs:
+            u = (ref.get("url") or "").strip()
+            if "cisa.gov/news-events/ics-advisories" in u or "cisa.gov/news-events/ics-medical-advisories" in u:
+                url = u
+                break
+        if not url and advisory_id:
+            slug = advisory_id.lower()
+            prefix = "ics-medical-advisories" if slug.startswith("icsma-") else "ics-advisories"
+            url = f"https://www.cisa.gov/news-events/{prefix}/{slug}"
+    else:
+        for ref in refs:
+            u = (ref.get("url") or "").strip()
+            if u.startswith("http") and not u.lower().endswith((".json", ".asc", ".sha256", ".sha512")):
+                url = u
+                break
+        if not url:
+            for ref in refs:
+                u = (ref.get("url") or "").strip()
+                if u.startswith("http"):
+                    url = u
+                    break
+    if not url:
+        url = fallback_url
+
+    note_paragraphs = [
+        clean_html(n.get("text"))
+        for n in (document.get("notes") or [])
+        if (n.get("category") or "").lower() in ("summary", "general", "details", "description", "other") and n.get("text")
+    ]
+    note_paragraphs = [p for p in note_paragraphs if len(p) >= 35][:8]
+    summary = " ".join(note_paragraphs)[:1800]
+
+    vendors: list[str] = []
+    products: list[str] = []
+    _extract_csaf_products((doc.get("product_tree") or {}).get("branches") or [], vendors, products)
+    if not vendors and source.get("default_vendor"):
+        vendors.append(source["default_vendor"])
+
+    cves: list[str] = []
+    best_score: float | None = None
+    best_severity: str | None = None
+    best_vector: str | None = None
+    mitigations: list[str] = []
+
+    for vuln in doc.get("vulnerabilities") or []:
+        cve = (vuln.get("cve") or "").strip().upper()
+        if cve and cve not in cves:
+            cves.append(cve)
+        for sc in vuln.get("scores") or []:
+            for key in ("cvss_v4", "cvss_v3", "cvss_v2"):
+                block = sc.get(key)
+                if isinstance(block, dict) and block.get("baseScore") is not None:
+                    val = float(block["baseScore"])
+                    if best_score is None or val > best_score:
+                        best_score = val
+                        best_severity = (block.get("baseSeverity") or _cvss_to_severity(val)).upper()
+                        best_vector = block.get("vectorString")
+        for rem in vuln.get("remediations") or []:
+            det = clean_html(rem.get("details"))
+            if det and det not in mitigations:
+                mitigations.append(det)
+
+    if is_cisa and advisory_id and advisory_id not in title:
+        full_title = f"CISA ICS Advisory ({advisory_id}): {title}"
+    elif advisory_id and advisory_id not in title:
+        full_title = f"{source['name']} ({advisory_id}): {title}"
+    else:
+        full_title = title
+
+    return {
+        "source_id": source["id"],
+        "category": source["category"],
+        "source_name": source["name"],
+        "source_priority": source.get("priority", 116),
+        "lang": source.get("lang", "en"),
+        "topic_filter": source.get("topic_filter"),
+        "is_gnews": False,
+        "title": full_title,
+        "author": source.get("author") or source["name"],
+        "description": summary,
+        "paragraphs": note_paragraphs,
+        "url": url,
+        "published_at": release_dt.isoformat(),
+        "ot": {
+            "advisory_id": advisory_id or None,
+            "vendors": vendors[:6],
+            "products": products[:8],
+            "cves": cves[:8],
+            "cvss_score": best_score,
+            "cvss_severity": best_severity,
+            "cvss_vector": best_vector,
+            "mitigations": " ".join(mitigations[:2])[:600] if mitigations else None,
+            "mitigations_list": mitigations[:5],
+            "kev": False,
+            "kev_due_date": None,
+            "ransomware_use": None,
+            "cve_details": [],
+        },
+    }
+
+
+def _fetch_csaf_csv(source: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_csv = _http_get_cached(source["url"]).decode("utf-8", errors="replace")
+    base_url = source.get("csaf_base_url") or _CSAF_BASE
     reader = csv.reader(io.StringIO(raw_csv))
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=FALLBACK_WINDOW_HOURS + 6)
@@ -472,103 +603,52 @@ def _fetch_cisa_csaf(source: dict[str, Any]) -> list[dict[str, Any]]:
 
     items: list[dict[str, Any]] = []
     for rel_path, csv_dt in recent_paths:
+        doc_url = urllib.parse.urljoin(base_url, rel_path)
         try:
-            doc = json.loads(_http_get(_CSAF_BASE + rel_path, timeout=10))
+            doc = json.loads(_http_get(doc_url, timeout=10))
+            items.append(_parse_csaf_document(doc, source, csv_dt, doc_url))
         except Exception as exc:
-            logger.warning("Failed fetching CSAF %s: %s", rel_path, exc)
+            logger.warning("Failed fetching CSAF %s (%s): %s", source["id"], rel_path, exc)
+    return items
+
+
+def _fetch_csaf_rolie(source: dict[str, Any]) -> list[dict[str, Any]]:
+    feed_data = json.loads(_http_get_cached(source["url"], timeout=12))
+    entries = (feed_data.get("feed") or {}).get("entry") or []
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=FALLBACK_WINDOW_HOURS + 6)
+
+    recent_entries: list[tuple[str, datetime]] = []
+    for entry in entries:
+        dt = parse_datetime_utc(entry.get("updated") or entry.get("published"))
+        if not dt or dt < cutoff:
             continue
-
-        document = doc.get("document") or {}
-        tracking = document.get("tracking") or {}
-        advisory_id = (tracking.get("id") or "").strip()
-        title = (document.get("title") or advisory_id).strip()
-        release_dt = parse_datetime_utc(tracking.get("current_release_date")) or csv_dt
-
-        url = ""
-        for ref in document.get("references") or []:
-            u = (ref.get("url") or "").strip()
-            if "cisa.gov/news-events/ics-advisories" in u or "cisa.gov/news-events/ics-medical-advisories" in u:
-                url = u
+        doc_url = ""
+        for lnk in entry.get("link") or []:
+            if (lnk.get("rel") or "").lower() == "self" and lnk.get("href"):
+                doc_url = str(lnk["href"]).strip()
                 break
-        if not url and advisory_id:
-            slug = advisory_id.lower()
-            prefix = "ics-medical-advisories" if slug.startswith("icsma-") else "ics-advisories"
-            url = f"https://www.cisa.gov/news-events/{prefix}/{slug}"
+        if not doc_url:
+            content = entry.get("content") or {}
+            if isinstance(content, dict) and content.get("src"):
+                doc_url = str(content["src"]).strip()
+        if doc_url:
+            recent_entries.append((urllib.parse.urljoin(source["url"], doc_url), dt))
+        if len(recent_entries) >= 10:
+            break
 
-        note_paragraphs = [
-            clean_html(n.get("text"))
-            for n in (document.get("notes") or [])
-            if (n.get("category") or "").lower() in ("summary", "general", "details", "other") and n.get("text")
-        ]
-        note_paragraphs = [p for p in note_paragraphs if len(p) >= 35][:8]
-        summary = " ".join(note_paragraphs)[:1800]
-
-        vendors: list[str] = []
-        products: list[str] = []
-        _extract_csaf_products((doc.get("product_tree") or {}).get("branches") or [], vendors, products)
-
-        cves: list[str] = []
-        best_score: float | None = None
-        best_severity: str | None = None
-        best_vector: str | None = None
-        mitigations: list[str] = []
-
-        for vuln in doc.get("vulnerabilities") or []:
-            cve = (vuln.get("cve") or "").strip().upper()
-            if cve and cve not in cves:
-                cves.append(cve)
-            for sc in vuln.get("scores") or []:
-                for key in ("cvss_v4", "cvss_v3", "cvss_v2"):
-                    block = sc.get(key)
-                    if isinstance(block, dict) and block.get("baseScore") is not None:
-                        val = float(block["baseScore"])
-                        if best_score is None or val > best_score:
-                            best_score = val
-                            best_severity = (block.get("baseSeverity") or _cvss_to_severity(val)).upper()
-                            best_vector = block.get("vectorString")
-            for rem in vuln.get("remediations") or []:
-                det = clean_html(rem.get("details"))
-                if det and det not in mitigations:
-                    mitigations.append(det)
-
-        full_title = f"CISA ICS Advisory ({advisory_id}): {title}" if advisory_id and advisory_id not in title else title
-        items.append(
-            {
-                "source_id": source["id"],
-                "category": source["category"],
-                "source_name": "CISA ICS Advisories",
-                "source_priority": source.get("priority", 120),
-                "lang": "en",
-                "topic_filter": None,
-                "is_gnews": False,
-                "title": full_title,
-                "author": "CISA",
-                "description": summary,
-                "paragraphs": note_paragraphs,
-                "url": url,
-                "published_at": release_dt.isoformat(),
-                "ot": {
-                    "advisory_id": advisory_id or None,
-                    "vendors": vendors[:6],
-                    "products": products[:8],
-                    "cves": cves[:8],
-                    "cvss_score": best_score,
-                    "cvss_severity": best_severity,
-                    "cvss_vector": best_vector,
-                    "mitigations": " ".join(mitigations[:2])[:600] if mitigations else None,
-                    "mitigations_list": mitigations[:5],
-                    "kev": False,
-                    "kev_due_date": None,
-                    "ransomware_use": None,
-                    "cve_details": [],
-                },
-            }
-        )
+    items: list[dict[str, Any]] = []
+    for doc_url, entry_dt in recent_entries:
+        try:
+            doc = json.loads(_http_get(doc_url, timeout=10))
+            items.append(_parse_csaf_document(doc, source, entry_dt, doc_url))
+        except Exception as exc:
+            logger.warning("Failed fetching ROLIE CSAF %s (%s): %s", source["id"], doc_url, exc)
     return items
 
 
 def _fetch_cisa_kev(source: dict[str, Any]) -> list[dict[str, Any]]:
-    data = json.loads(_http_get(source["url"], timeout=14))
+    data = json.loads(_http_get_cached(source["url"], timeout=14))
     vulns = data.get("vulnerabilities") or []
     kev_map = {(v.get("cveID") or "").strip().upper(): v for v in vulns if v.get("cveID")}
     with _KEV_LOCK:
@@ -603,7 +683,7 @@ def _fetch_cisa_kev(source: dict[str, Any]) -> list[dict[str, Any]]:
                 "source_name": "CISA KEV",
                 "source_priority": source.get("priority", 112),
                 "lang": "en",
-                "topic_filter": None,
+                "topic_filter": source.get("topic_filter"),
                 "is_gnews": False,
                 "title": title,
                 "author": "CISA",
@@ -701,11 +781,16 @@ def fetch_cve_metadata(cve_id: str, store: EncryptedStateStore) -> dict[str, Any
 
 
 def enrich_direct_article_page(item: dict[str, Any]) -> None:
-    """Politely fetch rich multi-paragraph text, author, and real CVE IDs for the final selected ~29 direct articles."""
+    """Politely fetch rich multi-paragraph text, author, and real CVE IDs for the final selected ~32 direct articles."""
     if item.get("is_gnews"):
         return
     url = item.get("url", "")
-    if not url.startswith("http") or "nvd.nist.gov/vuln/detail/" in url or "cisa.gov/news-events/ics" in url:
+    if (
+        not url.startswith("http")
+        or url.lower().endswith((".pdf", ".json"))
+        or "nvd.nist.gov/vuln/detail/" in url
+        or "cisa.gov/news-events/ics" in url
+    ):
         return
 
     existing_paras = list(item.get("paragraphs") or [])
@@ -863,16 +948,22 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
         )
 
     if not vendors:
-        known_ot_vendors = [
+        known_ci_vendors = [
             "Siemens", "Rockwell Automation", "Schneider Electric", "Mitsubishi Electric",
-            "Honeywell", "ABB", "GE Vernova", "Emerson", "Yokogawa", "Omron", "Moxa",
-            "Advantech", "Phoenix Contact", "WAGO", "B&R", "Delta Electronics",
-            "Hitachi Energy", "Johnson Controls", "Xona",
-            "GL.iNet", "Fortinet", "Ivanti", "Cisco", "Palo Alto Networks", "F5", "ScyllaDB", "Adminer",
+            "Honeywell", "GE Vernova", "Emerson", "Yokogawa", "Omron", "Moxa",
+            "Advantech", "Phoenix Contact", "Beckhoff", "Pilz", "Festo",
+            "Janitza", "Turck", "Weidmüller", "Unitronics", "Eaton",
+            "Inductive Automation", "Delta Electronics", "Hitachi Energy",
+            "Johnson Controls", "Xona", "Nozomi Networks",
+            "GL.iNet", "Fortinet", "Ivanti", "Cisco", "Palo Alto Networks", "ScyllaDB", "Adminer",
         ]
+        known_cs_vendors = ["ABB", "B&R", "WAGO", "CODESYS", "SICK", "AVEVA", "F5"]
         low_text = combined_text.lower()
-        for kv in known_ot_vendors:
+        for kv in known_ci_vendors:
             if re.search(rf"\b{re.escape(kv.lower())}\b", low_text):
+                vendors.append(kv)
+        for kv in known_cs_vendors:
+            if re.search(rf"\b{re.escape(kv)}\b", combined_text):
                 vendors.append(kv)
 
     if not mitigations_list:
@@ -918,17 +1009,19 @@ def _fetch_single_source(
     sid = source["id"]
     try:
         stype = source["type"]
-        if stype == "cisa_csaf":
-            items = _fetch_cisa_csaf(source)
+        if stype in ("cisa_csaf", "csaf_csv"):
+            items = _fetch_csaf_csv(source)
+        elif stype == "csaf_rolie":
+            items = _fetch_csaf_rolie(source)
         elif stype == "cisa_kev":
             items = _fetch_cisa_kev(source)
         elif stype == "gnews":
             with _GNEWS_LOCK:
-                raw = _http_get(source["url"])
+                raw = _http_get_cached(source["url"])
                 time.sleep(0.45)
             items = _parse_rss_or_atom(source, raw)
         else:
-            raw = _http_get(source["url"])
+            raw = _http_get_cached(source["url"])
             items = _parse_rss_or_atom(source, raw)
 
         store.save_source_success(sid, source["category"], source["name"], items)
@@ -942,12 +1035,16 @@ def _fetch_single_source(
 
 
 def fetch_all_sources(store: EncryptedStateStore) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    with _RUN_HTTP_LOCK:
+        _RUN_HTTP_CACHE.clear()
+    store.prune_sources({s["id"] for s in SOURCES})
+
     all_items: list[dict[str, Any]] = []
     ok_count = 0
     fallback_count = 0
     failed_sources: list[str] = []
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=14) as pool:
         futures = {pool.submit(_fetch_single_source, src, store): src for src in SOURCES}
         for fut in as_completed(futures):
             src = futures[fut]
