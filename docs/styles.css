@@ -1132,29 +1132,61 @@ body {
 /* =========================================================
    CLICKABLE CARD FOOTER ACTIONS
    ========================================================= */
+.story-title-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  background: none;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+
 .story-footer-actions {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-.story-read-more {
+.story-read-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--primary);
+  color: var(--primary-ink);
+  font-family: var(--font-sans);
+  font-size: 0.77rem;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 0.79rem;
-  font-weight: 600;
-  color: var(--ink);
+  cursor: pointer;
+}
+
+.story-read-btn:active {
+  transform: scale(0.97);
 }
 
 .story-orig-mini {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
   font-size: 0.76rem;
   font-weight: 500;
   color: var(--ink-muted);
   text-decoration: none;
-  padding: 4px 8px;
-  border-radius: 7px;
+  padding: 0 9px;
+  border-radius: 8px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
 }

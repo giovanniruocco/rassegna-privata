@@ -1,4 +1,4 @@
-/* Rassegna Privata — Client-side Web Crypto AES-256-GCM Decryption, Editorial Feed & Full-Screen Italian Reader */
+/* Rassegna Privata — Client-side Web Crypto AES-256-GCM Decryption, iOS-native Touch Reader & Editorial Feed */
 
 (function () {
   "use strict";
@@ -14,11 +14,54 @@
     itemsById: new Map(),
     activeCategory: "all",
     openArticleId: null,
+    savedScrollY: 0,
     readerLarge: localStorage.getItem(READER_FONT_KEY) === "1",
     refreshTimer: null,
     reloading: false,
     toastTimeout: null,
   };
+
+  function ensureReaderDom() {
+    let overlay = document.getElementById("article-reader");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "article-reader";
+      overlay.className = "reader-overlay hidden";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-labelledby", "reader-title");
+      overlay.innerHTML = `
+        <div class="reader-topbar">
+          <button id="reader-back-btn" type="button" class="reader-back-btn" aria-label="Torna alla rassegna">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+            <span>Indietro</span>
+          </button>
+          <div class="reader-topbar-actions">
+            <button id="reader-font-btn" type="button" class="icon-btn" aria-label="Cambia dimensione testo">Aa</button>
+            <a id="reader-top-original" class="icon-btn reader-orig-btn" href="#" target="_blank" rel="noopener noreferrer">
+              <span>Originale ↗</span>
+            </a>
+          </div>
+        </div>
+        <div id="reader-scroll" class="reader-scroll">
+          <article id="reader-body" class="reader-article"></article>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+    }
+    return {
+      articleReader: overlay,
+      readerBackBtn: document.getElementById("reader-back-btn"),
+      readerFontBtn: document.getElementById("reader-font-btn"),
+      readerTopOriginal: document.getElementById("reader-top-original"),
+      readerScroll: document.getElementById("reader-scroll"),
+      readerBody: document.getElementById("reader-body"),
+    };
+  }
+
+  const readerEls = ensureReaderDom();
 
   const els = {
     lockScreen: document.getElementById("lock-screen"),
@@ -44,17 +87,13 @@
     footerSourcesSummary: document.getElementById("footer-sources-summary"),
     footerSourcesBtn: document.getElementById("footer-sources-btn"),
 
-    articleReader: document.getElementById("article-reader"),
-    readerBackBtn: document.getElementById("reader-back-btn"),
-    readerFontBtn: document.getElementById("reader-font-btn"),
-    readerTopOriginal: document.getElementById("reader-top-original"),
-    readerScroll: document.getElementById("reader-scroll"),
-    readerBody: document.getElementById("reader-body"),
+    ...readerEls,
 
     settingsSheet: document.getElementById("settings-sheet"),
     closeSheetBtn: document.getElementById("close-sheet-btn"),
     themeButtons: Array.from(document.querySelectorAll("[data-theme-choice]")),
     sourcesList: document.getElementById("sources-list"),
+    hardReloadBtn: document.getElementById("hard-reload-btn"),
     lockNowBtn: document.getElementById("lock-now-btn"),
     toastBar: document.getElementById("toast-bar"),
   };
@@ -74,6 +113,10 @@
     MEDIUM: { label: "Media", cls: "cvss-medium" },
     LOW: { label: "Bassa", cls: "cvss-low" },
   };
+
+  function isStandaloneIosPwa() {
+    return Boolean(window.navigator.standalone) || window.matchMedia("(display-mode: standalone)").matches;
+  }
 
   /* ---------------------------------------------------------
      WEB CRYPTO AES-256-GCM + PBKDF2-SHA256 DECRYPTION
@@ -151,11 +194,12 @@
   }
 
   function applyReaderFont() {
-    els.readerBody.classList.toggle("reader-large", state.readerLarge);
-    els.readerFontBtn.classList.toggle("active-toggle", state.readerLarge);
+    if (els.readerBody) els.readerBody.classList.toggle("reader-large", state.readerLarge);
+    if (els.readerFontBtn) els.readerFontBtn.classList.toggle("active-toggle", state.readerLarge);
   }
 
   function showToast(msg) {
+    if (!els.toastBar) return;
     els.toastBar.textContent = msg;
     els.toastBar.classList.remove("hidden");
     if (state.toastTimeout) clearTimeout(state.toastTimeout);
@@ -249,9 +293,13 @@
 
   function indexItems(briefing) {
     state.itemsById.clear();
-    (briefing.top_stories || []).forEach((it) => state.itemsById.set(it.id, it));
+    (briefing.top_stories || []).forEach((it) => {
+      if (it && it.id) state.itemsById.set(String(it.id), it);
+    });
     (briefing.categories || []).forEach((cat) => {
-      (cat.items || []).forEach((it) => state.itemsById.set(it.id, it));
+      (cat.items || []).forEach((it) => {
+        if (it && it.id) state.itemsById.set(String(it.id), it);
+      });
     });
   }
 
@@ -375,12 +423,14 @@
   }
 
   function openArticleReader(articleId) {
-    const item = state.itemsById.get(articleId);
+    const item = state.itemsById.get(String(articleId));
     if (!item) return;
 
-    state.openArticleId = articleId;
+    state.savedScrollY = window.scrollY || window.pageYOffset || 0;
+    state.openArticleId = String(articleId);
+
     const meta = CATEGORY_META[item.category] || { name: item.category, accent: "slate" };
-    els.readerTopOriginal.href = item.url;
+    if (els.readerTopOriginal) els.readerTopOriginal.href = item.url;
 
     const paragraphs = Array.isArray(item.detail_paragraphs) && item.detail_paragraphs.length
       ? item.detail_paragraphs
@@ -461,18 +511,34 @@
     els.readerScroll.scrollTop = 0;
     document.body.classList.add("no-scroll");
 
-    if (window.location.hash !== `#art-${articleId}`) {
-      history.pushState({ articleId }, "", `#art-${articleId}`);
+    if (!isStandaloneIosPwa()) {
+      try {
+        if (window.location.hash !== `#art-${articleId}`) {
+          history.pushState({ articleId }, "", `#art-${articleId}`);
+        }
+      } catch (_err) {
+        // Ignore history restrictions.
+      }
     }
   }
 
   function closeArticleReader(syncHistory = true) {
     if (!state.openArticleId && els.articleReader.classList.contains("hidden")) return;
+    const scrollBack = state.savedScrollY;
     state.openArticleId = null;
     els.articleReader.classList.add("hidden");
     document.body.classList.remove("no-scroll");
-    if (syncHistory && window.location.hash.startsWith("#art-")) {
-      history.back();
+    if (scrollBack > 0) {
+      window.scrollTo(0, scrollBack);
+    }
+    if (syncHistory && !isStandaloneIosPwa()) {
+      try {
+        if (window.location.hash.startsWith("#art-")) {
+          history.back();
+        }
+      } catch (_err) {
+        // Ignore history restrictions.
+      }
     }
   }
 
@@ -575,10 +641,10 @@
     const extBadge = item.extended_72h ? `<span class="tag-72h">72h</span>` : "";
     const cacheBadge = item.from_cache_fallback ? `<span class="tag-72h">Cache</span>` : "";
     const paraCount = Array.isArray(item.detail_paragraphs) ? item.detail_paragraphs.length : 1;
-    const readCue = paraCount > 1 ? `Approfondisci (${item.reading_minutes || 2} min)` : "Approfondisci";
+    const readCue = paraCount > 1 ? `Approfondisci · ${item.reading_minutes || 2} min` : "Approfondisci";
 
     return `
-      <article class="story-card ${isTop ? "top-story" : ""} accent-${meta.accent}" data-article-id="${escapeHtml(item.id)}" role="button" tabindex="0" aria-label="Apri approfondimento: ${escapeHtml(item.title)}">
+      <article class="story-card ${isTop ? "top-story" : ""} accent-${meta.accent}" data-article-id="${escapeHtml(item.id)}">
         <div class="story-meta-row">
           <div class="story-meta-left">
             ${isTop ? `<span class="rank-num">0${opts.topRank}</span>` : ""}
@@ -589,7 +655,9 @@
           <time class="story-time" datetime="${escapeHtml(item.published_at)}">${escapeHtml(dateLabel)}</time>
         </div>
 
-        <h3 class="story-title">${escapeHtml(item.title)}</h3>
+        <h3 class="story-title">
+          <button type="button" class="story-title-btn" data-open-article="${escapeHtml(item.id)}">${escapeHtml(item.title)}</button>
+        </h3>
 
         <p class="story-summary">${escapeHtml(item.summary)}</p>
 
@@ -603,12 +671,12 @@
         <div class="story-footer">
           <span class="story-source">${escapeHtml(item.source_name)}</span>
           <div class="story-footer-actions">
-            <span class="story-read-more">
-              ${escapeHtml(readCue)}
+            <button type="button" class="story-read-btn" data-open-article="${escapeHtml(item.id)}">
+              <span>${escapeHtml(readCue)}</span>
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="9 18 15 12 9 6"></polyline>
               </svg>
-            </span>
+            </button>
             <a class="story-orig-mini" data-stop-card="1" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" aria-label="Apri articolo originale su ${escapeHtml(item.source_name)}">
               Originale ↗
             </a>
@@ -644,21 +712,6 @@
         `;
       })
       .join("");
-  }
-
-  function bindCardInteractions() {
-    els.feedMain.querySelectorAll("[data-stop-card]").forEach((el) => {
-      el.addEventListener("click", (e) => e.stopPropagation());
-    });
-    els.feedMain.querySelectorAll(".story-card[data-article-id]").forEach((card) => {
-      card.addEventListener("click", () => openArticleReader(card.dataset.articleId));
-      card.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openArticleReader(card.dataset.articleId);
-        }
-      });
-    });
   }
 
   function renderBriefing() {
@@ -727,7 +780,6 @@
     });
 
     els.feedMain.innerHTML = sections.join("");
-    bindCardInteractions();
     renderSourceStatuses(b.source_statuses || []);
   }
 
@@ -769,7 +821,27 @@
   }
 
   /* ---------------------------------------------------------
-     EVENTS
+     DELEGATED CARD CLICK HANDLER (ROCK-SOLID ON iOS SAFARI)
+     --------------------------------------------------------- */
+  els.feedMain.addEventListener("click", (e) => {
+    // Allow direct external links (Originale ↗ and CVE chips) to work normally.
+    if (e.target.closest("a[href]")) return;
+
+    const btn = e.target.closest("[data-open-article]");
+    if (btn) {
+      e.preventDefault();
+      openArticleReader(btn.dataset.openArticle);
+      return;
+    }
+
+    const card = e.target.closest(".story-card[data-article-id]");
+    if (card) {
+      openArticleReader(card.dataset.articleId);
+    }
+  });
+
+  /* ---------------------------------------------------------
+     OTHER EVENTS
      --------------------------------------------------------- */
   els.togglePwVis.addEventListener("click", () => {
     els.loginPassword.type = els.loginPassword.type === "password" ? "text" : "password";
@@ -805,6 +877,12 @@
   els.settingsSheet.addEventListener("click", (e) => {
     if (e.target === els.settingsSheet) els.settingsSheet.classList.add("hidden");
   });
+
+  if (els.hardReloadBtn) {
+    els.hardReloadBtn.addEventListener("click", () => {
+      window.location.replace(`${window.location.pathname}?r=${Date.now()}`);
+    });
+  }
 
   els.readerBackBtn.addEventListener("click", () => closeArticleReader(true));
   els.readerFontBtn.addEventListener("click", () => {

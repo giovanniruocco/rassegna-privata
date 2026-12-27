@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="robots" content="noindex, nofollow, noarchive" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
   <meta name="description" content="Rassegna privata personale delle notizie più importanti del giorno." />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -11,13 +13,13 @@
   <meta name="theme-color" content="#F6F5F0" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0C0E12" media="(prefers-color-scheme: dark)" />
   <title>Rassegna Privata</title>
-  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="manifest" href="./manifest.webmanifest?v=20261227b" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css?v=20261227b" />
 </head>
 <body>
   <!-- PRIVATE DECRYPTION GATE -->
@@ -182,10 +184,11 @@
         </section>
 
         <section class="settings-group">
-          <h3>Sicurezza &amp; aggiornamento</h3>
+          <h3>Sicurezza &amp; versione</h3>
           <div class="info-box">
-            Per cambiare la tua password o aggiungere una chiave <code>GEMINI_API_KEY</code> opzionale, aggiorna i Secrets (<code>BRIEFING_PASSPHRASE</code>) nelle impostazioni del repository e rilancia il workflow di aggiornamento.
+            <strong>Versione lettore 2.1</strong> · Per cambiare password o aggiungere <code>GEMINI_API_KEY</code>, aggiorna <code>BRIEFING_PASSPHRASE</code> nei GitHub Secrets e rilancia il workflow.
           </div>
+          <button id="hard-reload-btn" type="button" class="reader-secondary-btn" style="margin-top: 10px;">Ricarica interfaccia (svuota cache)</button>
         </section>
 
         <section class="settings-group">
@@ -197,6 +200,6 @@
 
   <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
 
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=20261227b" defer></script>
 </body>
 </html>
