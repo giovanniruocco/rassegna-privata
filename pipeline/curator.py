@@ -20,6 +20,7 @@ from .config import (
     CATEGORIES,
     FALLBACK_WINDOW_HOURS,
     ITEMS_PER_CATEGORY,
+    OT_FALLBACK_WINDOW_HOURS,
     PRIMARY_WINDOW_HOURS,
     REFRESH_CADENCE_MINUTES,
     TOP_STORIES_COUNT,
@@ -447,7 +448,7 @@ def _mask_technical_tokens(text: str) -> tuple[str, list[str]]:
         return f"__TOK{idx}__"
 
     masked = re.sub(
-        r"\b(?:CVE-\d{4}-\d{4,7}|ICSA-\d{2}-\d{3}-\d{2}|ICSMA-\d{2}-\d{3}-\d{2}|SEVD-\d{4}-\d{3}-\d{2}|SSA-\d{5,7}|VDE-\d{4}-\d{3}|CVSS|CISA KEV|CERT@VDE|Game Pass|Xbox Wire|Quick Resume|ScyllaDB|CatDV|BOD 26-04)\b",
+        r"\b(?:CISA ICS Advisory|ABB & B&R PSIRT|Siemens ProductCERT|Schneider Electric PSIRT|CVE-\d{4}-\d{4,7}|ICSA-\d{2}-\d{3}-\d{2}|ICSMA-\d{2}-\d{3}-\d{2}|SEVD-\d{4}-\d{3}-\d{2}|SSA-\d{5,7}|VDE-\d{4}-\d{3}|CVSS|CISA KEV|CERT@VDE|Game Pass|Xbox Wire|Quick Resume|ScyllaDB|CatDV|BOD 26-04)\b",
         _mask,
         text,
     )
@@ -975,6 +976,7 @@ def _finalize_item(
         "published_at": dt.isoformat(),
         "age_hours": round(age_hours, 1),
         "extended_72h": extended_72h or age_hours > PRIMARY_WINDOW_HOURS,
+        "extended_7d": age_hours > FALLBACK_WINDOW_HOURS,
         "from_cache_fallback": bool(item.get("from_cache_fallback")),
         "importance_score": item.get("importance_score", 0.0),
         "corroboration_count": int(item.get("corroboration_count", 1)),
@@ -1000,7 +1002,8 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
         if age_hours < -2.0:
             continue
         item["age_hours"] = max(0.0, age_hours)
-        if age_hours <= FALLBACK_WINDOW_HOURS:
+        max_window = OT_FALLBACK_WINDOW_HOURS if cat == "ot_ics" else FALLBACK_WINDOW_HOURS
+        if age_hours <= max_window:
             candidates_by_cat[cat].append(item)
         elif item.get("from_cache_fallback"):
             fallback_reserve_by_cat[cat].append(item)
@@ -1049,15 +1052,22 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
             key=lambda x: (-x["importance_score"], x["age_hours"]),
         )
         within_72_only = sorted(
-            [x for x in deduped if x["age_hours"] > PRIMARY_WINDOW_HOURS],
+            [x for x in deduped if PRIMARY_WINDOW_HOURS < x["age_hours"] <= FALLBACK_WINDOW_HOURS],
+            key=lambda x: (-x["importance_score"], x["age_hours"]),
+        )
+        within_7d_only = sorted(
+            [x for x in deduped if x["age_hours"] > FALLBACK_WINDOW_HOURS],
             key=lambda x: (-x["importance_score"], x["age_hours"]),
         )
 
         chosen = within_24[:ITEMS_PER_CATEGORY]
-        extended = False
+        window_used = PRIMARY_WINDOW_HOURS
         if len(chosen) < ITEMS_PER_CATEGORY and within_72_only:
             chosen.extend(within_72_only[: ITEMS_PER_CATEGORY - len(chosen)])
-            extended = True
+            window_used = FALLBACK_WINDOW_HOURS
+        if cat_id == "ot_ics" and len(chosen) < ITEMS_PER_CATEGORY and within_7d_only:
+            chosen.extend(within_7d_only[: ITEMS_PER_CATEGORY - len(chosen)])
+            window_used = OT_FALLBACK_WINDOW_HOURS
 
         chosen.sort(key=lambda x: (-x["importance_score"], x["age_hours"]))
         for it in chosen:
@@ -1065,7 +1075,7 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
             used_global_items.append(it)
 
         selected_by_cat[cat_id] = chosen
-        window_by_cat[cat_id] = FALLBACK_WINDOW_HOURS if extended else PRIMARY_WINDOW_HOURS
+        window_by_cat[cat_id] = window_used
 
     # Deep-fetch multi-paragraph content & real CVEs for the ~32 selected items only.
     flat_selected = [it for items in selected_by_cat.values() for it in items]
@@ -1103,10 +1113,11 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
 
     all_curated = [it for items in curated_by_cat.values() for it in items]
     all_curated.sort(key=lambda x: (-x["importance_score"], x["age_hours"]))
+    fresh_for_top = [it for it in all_curated if it["age_hours"] <= FALLBACK_WINDOW_HOURS] or all_curated
 
     top_stories: list[dict[str, Any]] = []
     seen_top_cats: set[str] = set()
-    for it in all_curated:
+    for it in fresh_for_top:
         if len(top_stories) >= TOP_STORIES_COUNT:
             break
         if it["category"] not in seen_top_cats:

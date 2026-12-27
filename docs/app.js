@@ -470,7 +470,11 @@
     els.readerBody.innerHTML = `
       <div class="reader-meta-top">
         <span class="cat-tag">${escapeHtml(meta.name)}</span>
-        ${item.extended_72h ? `<span class="tag-72h">Finestra 72h</span>` : ""}
+        ${(item.extended_7d || item.age_hours > 72)
+          ? `<span class="tag-72h">Finestra 7 giorni</span>`
+          : item.extended_72h
+            ? `<span class="tag-72h">Finestra 72h</span>`
+            : ""}
         ${item.from_cache_fallback ? `<span class="tag-72h">Cache salvata</span>` : ""}
       </div>
 
@@ -641,7 +645,12 @@
     const meta = CATEGORY_META[item.category] || { name: item.category, accent: "slate" };
     const isTop = Boolean(opts.topRank);
     const dateLabel = formatStoryDate(item);
-    const extBadge = item.extended_72h ? `<span class="tag-72h">72h</span>` : "";
+    const extBadge =
+      item.extended_7d || item.age_hours > 72
+        ? `<span class="tag-72h">7g</span>`
+        : item.extended_72h
+          ? `<span class="tag-72h">72h</span>`
+          : "";
     const cacheBadge = item.from_cache_fallback ? `<span class="tag-72h">Cache</span>` : "";
     const paraCount = Array.isArray(item.detail_paragraphs) ? item.detail_paragraphs.length : 1;
     const readCue = paraCount > 1 ? `Approfondisci · ${item.reading_minutes || 2} min` : "Approfondisci";
@@ -762,11 +771,12 @@
         : (b.categories || []).filter((c) => c.id === state.activeCategory);
 
     catsToShow.forEach((cat) => {
-      const windowTag = cat.window_hours > 24 ? "Esteso 72h" : "Ultime 24h";
+      const windowTag = cat.window_hours >= 168 ? "Esteso 7g" : cat.window_hours > 24 ? "Esteso 72h" : "Ultime 24h";
+      const emptyWindow = cat.id === "ot_ics" ? "negli ultimi 7 giorni" : "nelle ultime 72 ore";
       const cardsHtml =
         cat.items && cat.items.length > 0
           ? `<div class="story-list">${cat.items.map((it) => renderStoryCard(it)).join("")}</div>`
-          : `<div class="empty-note">Nessuna notizia verificata nelle ultime 72 ore dalle fonti preferite per ${escapeHtml(cat.name)}.</div>`;
+          : `<div class="empty-note">Nessuna notizia verificata ${emptyWindow} dalle fonti preferite per ${escapeHtml(cat.name)}.</div>`;
 
       sections.push(`
         <section class="accent-${escapeHtml(cat.accent)}" aria-labelledby="cat-h-${escapeHtml(cat.id)}">

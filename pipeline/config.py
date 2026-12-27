@@ -15,6 +15,7 @@ ITEMS_PER_CATEGORY = 5
 TOP_STORIES_COUNT = 3
 PRIMARY_WINDOW_HOURS = 24
 FALLBACK_WINDOW_HOURS = 72
+OT_FALLBACK_WINDOW_HOURS = 168
 HTTP_TIMEOUT_SECONDS = 12
 REFRESH_CADENCE_MINUTES = 30
 
@@ -353,7 +354,7 @@ SOURCES: list[dict[str, Any]] = [
         "url": (
             "https://news.google.com/rss/search?"
             "q=(Siemens+OR+Rockwell+OR+Schneider+OR+Mitsubishi+OR+Honeywell+OR+Xona+OR+Dragos+OR+Claroty+OR+Nozomi+OR+SCADA+OR+PLC)"
-            "+(CVE+OR+vulnerability+OR+cyberattack+OR+ICS+OR+advisory+OR+authentication)+when:3d&hl=en-US&gl=US&ceid=US:en"
+            "+(CVE+OR+vulnerability+OR+cyberattack+OR+ICS+OR+advisory+OR+authentication)+when:7d&hl=en-US&gl=US&ceid=US:en"
         ),
         "lang": "en",
         "priority": 96,
@@ -367,7 +368,7 @@ SOURCES: list[dict[str, Any]] = [
         "url": (
             "https://news.google.com/rss/search?"
             "q=(%22OT+security%22+OR+%22ICS+security%22+OR+%22industrial+control%22+OR+%22power+grid%22+OR+%22water+utility%22+OR+%22energy+firm%22+OR+%22manufacturing+plant%22)"
-            "+(cyberattack+OR+ransomware+OR+hacked+OR+vulnerability+OR+malware)+when:3d&hl=en-US&gl=US&ceid=US:en"
+            "+(cyberattack+OR+ransomware+OR+hacked+OR+vulnerability+OR+malware)+when:7d&hl=en-US&gl=US&ceid=US:en"
         ),
         "lang": "en",
         "priority": 96,

@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .config import FALLBACK_WINDOW_HOURS, HTTP_TIMEOUT_SECONDS, SOURCES, USER_AGENT
+from .config import FALLBACK_WINDOW_HOURS, HTTP_TIMEOUT_SECONDS, OT_FALLBACK_WINDOW_HOURS, SOURCES, USER_AGENT
 from .crypto_store import EncryptedStateStore
 
 logger = logging.getLogger("rassegna.feeds")
@@ -586,7 +586,8 @@ def _fetch_csaf_csv(source: dict[str, Any]) -> list[dict[str, Any]]:
     base_url = source.get("csaf_base_url") or _CSAF_BASE
     reader = csv.reader(io.StringIO(raw_csv))
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=FALLBACK_WINDOW_HOURS + 6)
+    win_h = OT_FALLBACK_WINDOW_HOURS if source.get("category") == "ot_ics" else FALLBACK_WINDOW_HOURS
+    cutoff = now - timedelta(hours=win_h + 6)
 
     recent_paths: list[tuple[str, datetime]] = []
     for row in reader:
@@ -598,7 +599,7 @@ def _fetch_csaf_csv(source: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         if dt >= cutoff:
             recent_paths.append((rel_path, dt))
-        if dt < now - timedelta(days=10) or len(recent_paths) >= 12:
+        if dt < now - timedelta(days=12) or len(recent_paths) >= 12:
             break
 
     items: list[dict[str, Any]] = []
@@ -616,7 +617,8 @@ def _fetch_csaf_rolie(source: dict[str, Any]) -> list[dict[str, Any]]:
     feed_data = json.loads(_http_get_cached(source["url"], timeout=12))
     entries = (feed_data.get("feed") or {}).get("entry") or []
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=FALLBACK_WINDOW_HOURS + 6)
+    win_h = OT_FALLBACK_WINDOW_HOURS if source.get("category") == "ot_ics" else FALLBACK_WINDOW_HOURS
+    cutoff = now - timedelta(hours=win_h + 6)
 
     recent_entries: list[tuple[str, datetime]] = []
     for entry in entries:
@@ -656,7 +658,8 @@ def _fetch_cisa_kev(source: dict[str, Any]) -> list[dict[str, Any]]:
         _KEV_BY_CVE.update(kev_map)
 
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=FALLBACK_WINDOW_HOURS + 18)
+    win_h = OT_FALLBACK_WINDOW_HOURS if source.get("category") == "ot_ics" else FALLBACK_WINDOW_HOURS
+    cutoff = now - timedelta(hours=win_h + 18)
 
     items: list[dict[str, Any]] = []
     for v in vulns:
