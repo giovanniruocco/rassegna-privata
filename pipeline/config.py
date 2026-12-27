@@ -1,4 +1,4 @@
-"""Categories and preferred news sources configuration."""
+"""Categories (7 total: Informatica, Cybersecurity OT/ICS, Cybersecurity, IA, Finanza, Attualità, Xbox) and preferred sources."""
 
 from __future__ import annotations
 
@@ -26,10 +26,11 @@ USER_AGENT = (
 CATEGORIES: list[dict[str, Any]] = [
     {"id": "informatica", "name": "Informatica", "short_name": "Informatica", "accent": "blue", "order": 1},
     {"id": "ot_ics", "name": "Cybersecurity OT/ICS", "short_name": "OT / ICS", "accent": "red", "order": 2},
-    {"id": "ia", "name": "Intelligenza artificiale", "short_name": "IA", "accent": "emerald", "order": 3},
-    {"id": "finanza", "name": "Finanza", "short_name": "Finanza", "accent": "amber", "order": 4},
-    {"id": "attualita", "name": "Attualità", "short_name": "Attualità", "accent": "slate", "order": 5},
-    {"id": "xbox", "name": "Xbox", "short_name": "Xbox", "accent": "xbox", "order": 6},
+    {"id": "cybersecurity", "name": "Cybersecurity", "short_name": "Cyber", "accent": "cyan", "order": 3},
+    {"id": "ia", "name": "Intelligenza artificiale", "short_name": "IA", "accent": "emerald", "order": 4},
+    {"id": "finanza", "name": "Finanza", "short_name": "Finanza", "accent": "amber", "order": 5},
+    {"id": "attualita", "name": "Attualità", "short_name": "Attualità", "accent": "slate", "order": 6},
+    {"id": "xbox", "name": "Xbox", "short_name": "Xbox", "accent": "xbox", "order": 7},
 ]
 
 SOURCES: list[dict[str, Any]] = [
@@ -85,7 +86,7 @@ SOURCES: list[dict[str, Any]] = [
         "topic_filter": "tech",
     },
 
-    # 2. CYBERSECURITY OT/ICS
+    # 2. CYBERSECURITY OT/ICS (STRICTLY OT, ICS, SCADA, PLC, INDUSTRIAL & CRITICAL INFRASTRUCTURE ONLY)
     {
         "id": "cisa_csaf_ot",
         "category": "ot_ics",
@@ -93,35 +94,16 @@ SOURCES: list[dict[str, Any]] = [
         "type": "cisa_csaf",
         "url": "https://raw.githubusercontent.com/cisagov/CSAF/develop/csaf_files/OT/white/changes.csv",
         "lang": "en",
-        "priority": 120,
-    },
-    {
-        "id": "cisa_kev",
-        "category": "ot_ics",
-        "name": "CISA KEV",
-        "type": "cisa_kev",
-        "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
-        "lang": "en",
-        "priority": 112,
+        "priority": 122,
     },
     {
         "id": "securityweek_ics",
         "category": "ot_ics",
-        "name": "SecurityWeek",
+        "name": "SecurityWeek ICS/OT",
         "type": "rss",
         "url": "https://www.securityweek.com/category/ics-ot/feed/",
         "lang": "en",
-        "priority": 108,
-    },
-    {
-        "id": "securityweek_all",
-        "category": "ot_ics",
-        "name": "SecurityWeek",
-        "type": "rss",
-        "url": "https://www.securityweek.com/feed/",
-        "lang": "en",
-        "priority": 100,
-        "topic_filter": "ot_security",
+        "priority": 112,
     },
     {
         "id": "industrial_cyber",
@@ -130,36 +112,96 @@ SOURCES: list[dict[str, Any]] = [
         "type": "rss",
         "url": "https://industrialcyber.co/feed/",
         "lang": "en",
-        "priority": 96,
+        "priority": 106,
     },
     {
-        "id": "cybersecurity360_csirt",
+        "id": "cybersecurity360_ot",
         "category": "ot_ics",
-        "name": "CSIRT Italia / CyberSecurity360",
+        "name": "CyberSecurity360",
         "type": "rss",
         "url": "https://www.cybersecurity360.it/feed/",
         "lang": "it",
-        "priority": 96,
-        "topic_filter": "ot_security",
+        "priority": 98,
+        "topic_filter": "ot_strict",
     },
     {
-        "id": "ot_preferred_gnews",
+        "id": "ot_vendors_strict_gnews",
         "category": "ot_ics",
-        "name": "CISA / Dragos / Claroty",
+        "name": "OT/ICS Advisories",
         "type": "gnews",
         "url": (
             "https://news.google.com/rss/search?"
-            "q=(site:cisa.gov+OR+site:dragos.com+OR+site:claroty.com+OR+site:securityweek.com+OR+site:industrialcyber.co)"
-            "+(ICS+OR+OT+OR+SCADA+OR+PLC+OR+advisory+OR+CISA+OR+CVE+OR+vulnerability)"
-            "+when:3d&hl=en-US&gl=US&ceid=US:en"
+            "q=(Siemens+OR+Rockwell+OR+Schneider+OR+Mitsubishi+OR+Honeywell+OR+Xona+OR+Dragos+OR+Claroty+OR+SCADA+OR+PLC)"
+            "+(CVE+OR+vulnerability+OR+cyberattack+OR+ICS+OR+advisory+OR+authentication)+when:3d&hl=en-US&gl=US&ceid=US:en"
         ),
         "lang": "en",
-        "priority": 94,
-        "topic_filter": "ot_security",
+        "priority": 96,
+        "topic_filter": "ot_strict",
+    },
+
+    # 3. CYBERSECURITY (GENERALE: IT, CLOUD, ENTERPRISE, CVE, CISA KEV, CSIRT ITALIA)
+    {
+        "id": "cisa_kev",
+        "category": "cybersecurity",
+        "name": "CISA KEV",
+        "type": "cisa_kev",
+        "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+        "lang": "en",
+        "priority": 114,
+    },
+    {
+        "id": "securityweek_all",
+        "category": "cybersecurity",
+        "name": "SecurityWeek",
+        "type": "rss",
+        "url": "https://www.securityweek.com/feed/",
+        "lang": "en",
+        "priority": 108,
+        "topic_filter": "cyber_general",
+    },
+    {
+        "id": "the_hacker_news",
+        "category": "cybersecurity",
+        "name": "The Hacker News",
+        "type": "rss",
+        "url": "https://feeds.feedburner.com/TheHackersNews",
+        "lang": "en",
+        "priority": 108,
+        "topic_filter": "cyber_general",
+    },
+    {
+        "id": "security_affairs",
+        "category": "cybersecurity",
+        "name": "Security Affairs",
+        "type": "rss",
+        "url": "https://securityaffairs.com/feed",
+        "lang": "en",
+        "priority": 104,
+        "topic_filter": "cyber_general",
+    },
+    {
+        "id": "cybersecurity360_gen",
+        "category": "cybersecurity",
+        "name": "CyberSecurity360",
+        "type": "rss",
+        "url": "https://www.cybersecurity360.it/feed/",
+        "lang": "it",
+        "priority": 102,
+        "topic_filter": "cyber_general",
+    },
+    {
+        "id": "bleepingcomputer_gnews",
+        "category": "cybersecurity",
+        "name": "BleepingComputer",
+        "type": "gnews",
+        "url": "https://news.google.com/rss/search?q=site:bleepingcomputer.com/news/+when:3d&hl=en-US&gl=US&ceid=US:en",
+        "lang": "en",
+        "priority": 96,
+        "topic_filter": "cyber_general",
     },
     {
         "id": "csirt_italia_gnews",
-        "category": "ot_ics",
+        "category": "cybersecurity",
         "name": "CSIRT Italia",
         "type": "gnews",
         "url": (
@@ -168,11 +210,11 @@ SOURCES: list[dict[str, Any]] = [
             "+when:3d&hl=it&gl=IT&ceid=IT:it"
         ),
         "lang": "it",
-        "priority": 92,
-        "topic_filter": "ot_security",
+        "priority": 98,
+        "topic_filter": "cyber_general",
     },
 
-    # 3. INTELLIGENZA ARTIFICIALE
+    # 4. INTELLIGENZA ARTIFICIALE
     {
         "id": "mit_tech_review_ai",
         "category": "ia",
@@ -244,7 +286,7 @@ SOURCES: list[dict[str, Any]] = [
         "topic_filter": "ai",
     },
 
-    # 4. FINANZA
+    # 5. FINANZA
     {
         "id": "sole24ore_finanza",
         "category": "finanza",
@@ -304,7 +346,7 @@ SOURCES: list[dict[str, Any]] = [
         "topic_filter": "finance",
     },
 
-    # 5. ATTUALITÀ (ITALIA E MONDO)
+    # 6. ATTUALITÀ (ITALIA E MONDO)
     {
         "id": "ansa_home",
         "category": "attualita",
@@ -346,7 +388,7 @@ SOURCES: list[dict[str, Any]] = [
         "topic_filter": "news",
     },
 
-    # 6. XBOX
+    # 7. XBOX
     {
         "id": "xbox_wire",
         "category": "xbox",

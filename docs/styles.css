@@ -23,6 +23,8 @@
   --cat-blue-bg: rgba(29, 78, 216, 0.1);
   --cat-red: #b91c1c;
   --cat-red-bg: rgba(185, 28, 28, 0.1);
+  --cat-cyan: #0e7490;
+  --cat-cyan-bg: rgba(14, 116, 144, 0.11);
   --cat-emerald: #047857;
   --cat-emerald-bg: rgba(4, 120, 87, 0.1);
   --cat-amber: #b45309;
@@ -75,6 +77,8 @@
     --cat-blue-bg: rgba(96, 165, 250, 0.14);
     --cat-red: #f87171;
     --cat-red-bg: rgba(248, 113, 113, 0.15);
+    --cat-cyan: #22d3ee;
+    --cat-cyan-bg: rgba(34, 211, 238, 0.14);
     --cat-emerald: #34d399;
     --cat-emerald-bg: rgba(52, 211, 153, 0.14);
     --cat-amber: #fbbf24;
@@ -116,6 +120,8 @@
   --cat-blue-bg: rgba(96, 165, 250, 0.14);
   --cat-red: #f87171;
   --cat-red-bg: rgba(248, 113, 113, 0.15);
+  --cat-cyan: #22d3ee;
+  --cat-cyan-bg: rgba(34, 211, 238, 0.14);
   --cat-emerald: #34d399;
   --cat-emerald-bg: rgba(52, 211, 153, 0.14);
   --cat-amber: #fbbf24;
@@ -531,6 +537,7 @@ body {
 
 .accent-blue { --cat-color: var(--cat-blue); --cat-bg: var(--cat-blue-bg); }
 .accent-red { --cat-color: var(--cat-red); --cat-bg: var(--cat-red-bg); }
+.accent-cyan { --cat-color: var(--cat-cyan); --cat-bg: var(--cat-cyan-bg); }
 .accent-emerald { --cat-color: var(--cat-emerald); --cat-bg: var(--cat-emerald-bg); }
 .accent-amber { --cat-color: var(--cat-amber); --cat-bg: var(--cat-amber-bg); }
 .accent-slate { --cat-color: var(--cat-slate); --cat-bg: var(--cat-slate-bg); }
@@ -538,6 +545,7 @@ body {
 
 .dot.accent-blue { background: var(--cat-blue); }
 .dot.accent-red { background: var(--cat-red); }
+.dot.accent-cyan { background: var(--cat-cyan); }
 .dot.accent-emerald { background: var(--cat-emerald); }
 .dot.accent-amber { background: var(--cat-amber); }
 .dot.accent-slate { background: var(--cat-slate); }

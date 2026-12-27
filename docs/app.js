@@ -101,6 +101,7 @@
   const CATEGORY_META = {
     informatica: { name: "Informatica", short: "Informatica", accent: "blue" },
     ot_ics: { name: "Cybersecurity OT/ICS", short: "OT / ICS", accent: "red" },
+    cybersecurity: { name: "Cybersecurity", short: "Cyber", accent: "cyan" },
     ia: { name: "Intelligenza artificiale", short: "IA", accent: "emerald" },
     finanza: { name: "Finanza", short: "Finanza", accent: "amber" },
     attualita: { name: "Attualità", short: "Attualità", accent: "slate" },
@@ -321,8 +322,9 @@
   /* ---------------------------------------------------------
      FULL-SCREEN ITALIAN ARTICLE READER
      --------------------------------------------------------- */
-  function renderReaderOtSection(ot) {
+  function renderReaderOtSection(ot, category) {
     if (!ot) return "";
+    const heading = category === "ot_ics" ? "Scheda tecnica OT/ICS" : "Scheda tecnica vulnerabilità";
     const badges = [];
     if (ot.cvss_score !== null && ot.cvss_score !== undefined) {
       const sev = SEVERITY_IT[(ot.cvss_severity || "").toUpperCase()] || { label: "CVSS", cls: "cvss-medium" };
@@ -412,8 +414,8 @@
     if (!badges.length && !metaRows.length && !cvesHtml && !mitHtml) return "";
 
     return `
-      <section class="reader-ot-box" aria-label="Scheda tecnica Cybersecurity OT/ICS">
-        <h3 class="reader-subhead">Scheda tecnica OT/ICS</h3>
+      <section class="reader-ot-box" aria-label="${escapeHtml(heading)}">
+        <h3 class="reader-subhead">${escapeHtml(heading)}</h3>
         ${badges.length ? `<div class="ot-badges">${badges.join("")}</div>` : ""}
         ${metaRows.length ? `<div class="ot-grid">${metaRows.join("")}</div>` : ""}
         ${cvesHtml}
@@ -482,7 +484,7 @@
 
       ${keyPointsHtml}
 
-      ${item.category === "ot_ics" ? renderReaderOtSection(item.ot) : ""}
+      ${(item.category === "ot_ics" || item.category === "cybersecurity") ? renderReaderOtSection(item.ot, item.category) : ""}
 
       <section class="reader-content" aria-label="Approfondimento in italiano">
         <h3 class="reader-subhead">Approfondimento in italiano</h3>
@@ -591,8 +593,9 @@
     });
   }
 
-  function renderOtPanel(ot) {
+  function renderOtPanel(ot, category) {
     if (!ot) return "";
+    const ariaLabel = category === "ot_ics" ? "Dettagli tecnici Cybersecurity OT/ICS" : "Dettagli tecnici vulnerabilità";
     const badges = [];
     if (ot.cvss_score !== null && ot.cvss_score !== undefined) {
       const sev = SEVERITY_IT[(ot.cvss_severity || "").toUpperCase()] || { label: "CVSS", cls: "cvss-medium" };
@@ -626,7 +629,7 @@
     if (!badges.length && !rows.length && !mitigationHtml) return "";
 
     return `
-      <div class="ot-panel" aria-label="Dettagli tecnici Cybersecurity OT/ICS">
+      <div class="ot-panel" aria-label="${escapeHtml(ariaLabel)}">
         ${badges.length ? `<div class="ot-badges">${badges.join("")}</div>` : ""}
         ${rows.length ? `<div class="ot-grid">${rows.join("")}</div>` : ""}
         ${mitigationHtml}
@@ -666,7 +669,7 @@
           ${escapeHtml(item.why_it_matters)}
         </div>
 
-        ${item.category === "ot_ics" ? renderOtPanel(item.ot) : ""}
+        ${(item.category === "ot_ics" || item.category === "cybersecurity") ? renderOtPanel(item.ot, item.category) : ""}
 
         <div class="story-footer">
           <span class="story-source">${escapeHtml(item.source_name)}</span>

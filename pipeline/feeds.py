@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import threading
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -221,12 +222,20 @@ def extract_paragraphs_from_html(
     if ansa_pos:
         candidates.append(unescaped[ansa_pos.start() : ansa_pos.start() + 18000])
 
-    # 2. Explicit WordPress / SecurityWeek single-post body container (stops before infinite-scroll/sidebar).
-    wp_pos = re.search(r'class="[^"]*(?:zox-post-body\b|entry-content\b|article-content\b|post-content\b)[^"]*"', unescaped, re.IGNORECASE)
+    # 2. Explicit WordPress / SecurityWeek / The Hacker News single-post body container (stops before infinite-scroll/sidebar).
+    wp_pos = re.search(
+        r'(?:class|id)=["\'][^"\']*(?:zox-post-body\b|entry-content\b|article-content\b|post-content\b|articlebody\b)[^"\']*["\']',
+        unescaped,
+        re.IGNORECASE,
+    )
     if wp_pos:
-        slice_txt = unescaped[wp_pos.start() : wp_pos.start() + 16000]
+        slice_txt = unescaped[wp_pos.start() : wp_pos.start() + 18000]
         # Stop before related/author/comments markers if present inside the slice.
-        stop_m = re.search(r'class="[^"]*(?:zox-post-tags|zox-author-box|zox-related|related-posts|post-tags|comments-area)[^"]*"', slice_txt, re.IGNORECASE)
+        stop_m = re.search(
+            r'(?:class|id)=["\'][^"\']*(?:zox-post-tags|zox-author-box|zox-related|related-posts|post-tags|comments-area|stophere|note-b)[^"\']*["\']',
+            slice_txt,
+            re.IGNORECASE,
+        )
         if stop_m and stop_m.start() > 250:
             slice_txt = slice_txt[: stop_m.start()]
         candidates.append(slice_txt)
@@ -315,6 +324,8 @@ def _normalize_source_name(name: str) -> str:
         "claroty": "Claroty",
         "industrial cyber": "Industrial Cyber",
         "cybersecurity360": "CyberSecurity360",
+        "the hacker news": "The Hacker News",
+        "bleepingcomputer": "BleepingComputer",
     }
     return mapping.get(low, name.strip())
 
@@ -700,7 +711,7 @@ def enrich_direct_article_page(item: dict[str, Any]) -> None:
     existing_paras = list(item.get("paragraphs") or [])
     existing_len = sum(len(p) for p in existing_paras)
     needs_depth = existing_len < 1600 or len(existing_paras) < 4
-    needs_ot_cves = item.get("category") == "ot_ics" and not ((item.get("ot") or {}).get("cves"))
+    needs_ot_cves = item.get("category") in ("ot_ics", "cybersecurity") and not ((item.get("ot") or {}).get("cves"))
     if not needs_depth and not needs_ot_cves:
         return
 
@@ -718,41 +729,45 @@ def enrich_direct_article_page(item: dict[str, Any]) -> None:
         if auth_m:
             item["author"] = clean_html(auth_m.group(1))
 
-    if needs_ot_cves:
-        found_cves = sorted({m.upper() for m in CVE_REGEX.findall(raw_html)})
-        if found_cves:
-            ot = dict(item.get("ot") or {})
-            ot["cves"] = found_cves[:6]
-            item["ot"] = ot
-
-    if needs_depth:
+    if needs_depth or needs_ot_cves:
         page_paras = extract_paragraphs_from_html(
             raw_html,
             max_paragraphs=10,
             max_total_chars=3800,
             title_hint=item.get("title"),
         )
-        if page_paras and sum(len(p) for p in page_paras) > existing_len:
-            item["paragraphs"] = page_paras
-            # Also upgrade description if the RSS snippet was truncated with [...] or short.
-            if existing_len < 300 or "[...]" in item.get("description", ""):
-                item["description"] = " ".join(page_paras[:3])[:1400]
-        elif not existing_paras:
-            og_match = re.search(
-                r'<meta[^>]+(?:property|name)=["\'](?:og:description|description)["\'][^>]+content=["\']([^"\']{55,480})["\']',
-                raw_html,
-                re.IGNORECASE,
+        if needs_depth:
+            if page_paras and sum(len(p) for p in page_paras) > existing_len:
+                item["paragraphs"] = page_paras
+                # Also upgrade description if the RSS snippet was truncated with [...] or short.
+                if existing_len < 300 or "[...]" in item.get("description", ""):
+                    item["description"] = " ".join(page_paras[:3])[:1400]
+            elif not existing_paras:
+                og_match = re.search(
+                    r'<meta[^>]+(?:property|name)=["\'](?:og:description|description)["\'][^>]+content=["\']([^"\']{55,480})["\']',
+                    raw_html,
+                    re.IGNORECASE,
+                )
+                if og_match:
+                    og_text = clean_html(og_match.group(1))
+                    if og_text and og_text.lower().strip(". ") != item["title"].lower().strip(". "):
+                        item["paragraphs"] = [og_text]
+                        if len(item.get("description", "")) < 100:
+                            item["description"] = og_text
+
+        if needs_ot_cves:
+            body_text = " ".join(
+                [item.get("title", ""), item.get("description", ""), " ".join(page_paras or item.get("paragraphs") or [])]
             )
-            if og_match:
-                og_text = clean_html(og_match.group(1))
-                if og_text and og_text.lower().strip(". ") != item["title"].lower().strip(". "):
-                    item["paragraphs"] = [og_text]
-                    if len(item.get("description", "")) < 100:
-                        item["description"] = og_text
+            found_cves = sorted({m.upper() for m in CVE_REGEX.findall(body_text)})
+            if found_cves:
+                ot = dict(item.get("ot") or {})
+                ot["cves"] = found_cves[:6]
+                item["ot"] = ot
 
 
 def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> dict[str, Any] | None:
-    if item.get("category") != "ot_ics":
+    if item.get("category") not in ("ot_ics", "cybersecurity"):
         return None
 
     existing = item.get("ot") or {}
@@ -852,8 +867,8 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
             "Siemens", "Rockwell Automation", "Schneider Electric", "Mitsubishi Electric",
             "Honeywell", "ABB", "GE Vernova", "Emerson", "Yokogawa", "Omron", "Moxa",
             "Advantech", "Phoenix Contact", "WAGO", "B&R", "Delta Electronics",
-            "Hitachi Energy", "Johnson Controls", "Xona", "Quantum", "Six Apart",
-            "GL.iNet", "Fortinet", "Ivanti", "Cisco", "Palo Alto Networks", "F5", "ScyllaDB", "Nexi", "A2A",
+            "Hitachi Energy", "Johnson Controls", "Xona",
+            "GL.iNet", "Fortinet", "Ivanti", "Cisco", "Palo Alto Networks", "F5", "ScyllaDB", "Adminer",
         ]
         low_text = combined_text.lower()
         for kv in known_ot_vendors:
@@ -894,6 +909,9 @@ def extract_and_enrich_ot(item: dict[str, Any], store: EncryptedStateStore) -> d
     }
 
 
+_GNEWS_LOCK = threading.Lock()
+
+
 def _fetch_single_source(
     source: dict[str, Any], store: EncryptedStateStore
 ) -> tuple[str, list[dict[str, Any]], bool]:
@@ -904,6 +922,11 @@ def _fetch_single_source(
             items = _fetch_cisa_csaf(source)
         elif stype == "cisa_kev":
             items = _fetch_cisa_kev(source)
+        elif stype == "gnews":
+            with _GNEWS_LOCK:
+                raw = _http_get(source["url"])
+                time.sleep(0.45)
+            items = _parse_rss_or_atom(source, raw)
         else:
             raw = _http_get(source["url"])
             items = _parse_rss_or_atom(source, raw)

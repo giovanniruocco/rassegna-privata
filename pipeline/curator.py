@@ -63,9 +63,9 @@ _REJECT_CLICKBAIT_FLUFF = re.compile(
     r"oroscopo|horoscope|crossword|wordle|quiz\b|ricetta\b|negroni|"
     r"animal oddballs|in memoriam:.*films|"
     r"gli avvenimenti di (lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica)|"
-    r"ecco le \d+ notizie più lette|notizie più lette del 20|"
+    r"ecco le \d+ notizie più lette|notizie più lette del 20|video più visti|più visti nel 20|"
     r"here['’]s what you should do with your old|do you like gta|"
-    r"daily ot security news:|help center|developer community|"
+    r"daily ot security news:|help center|developer community|newsletter round\b|"
     r"in other news:|discussion:|debate:|most read of 202"
     r")",
     re.IGNORECASE,
@@ -89,15 +89,57 @@ _TECH_REJECT = re.compile(
     re.IGNORECASE,
 )
 
-_OT_KEEP = re.compile(
+_OT_STRICT_KEEP = re.compile(
     r"\b("
-    r"ics|ot\b|scada|plc|hmi|rtu|iiot|industrial|critical infrastructure|a2a\b|utility|energia|"
-    r"cisa|icsa-|icsma-|kev\b|csirt|acn\b|dragos|claroty|team82|nozomi|"
-    r"siemens|rockwell|schneider|mitsubishi|honeywell|abb|emerson|yokogawa|moxa|omron|xona|"
-    r"energy|grid|substation|manufacturing|water utility|pipeline|healthcare device|"
-    r"cve-\d{4}-|zero-day|0-day|cvss|firmware|router|vpn|firewall|vulnerability|vulnerabilità|"
-    r"ransomware|cyberattack|attacco cyber|attacchi cyber|attacco informatico|bollettino|nis2|dora\b|cra\b|cyber resilience"
+    r"ics\b|ot\b|scada|plc\b|plcs\b|hmi\b|rtu\b|dcs\b|iiot|bms\b|"
+    r"modbus|dnp3|opc[- ]ua|bacnet|profinet|iec\s*61850|"
+    r"operational technology|industrial control|industrial cyber|sistemi industriali|reti industriali|"
+    r"infrastrutture critiche|critical infrastructure|"
+    r"icsa-|icsma-|dragos|claroty|team82|nozomi|xona\b|"
+    r"siemens|rockwell automation|allen-bradley|schneider electric|mitsubishi electric|"
+    r"honeywell|abb\b|emerson|yokogawa|omron|moxa|advantech|phoenix contact|wago|delta electronics|"
+    r"hitachi energy|johnson controls|ge vernova|aveva|beckhoff|"
+    r"power grid|energy grid|electric grid|substation|water utility|wastewater|pipeline|refinery|"
+    r"energy firms?|rete elettrica|centrale elettrica|a2a\b|enel\b|terna\b|snam\b"
     r")\b",
+    re.IGNORECASE,
+)
+
+_OT_STRICT_REJECT = re.compile(
+    r"\b("
+    r"million dollar baby|hilary swank|baby|actor|actress|celebrity|"
+    r"coinbase|crypto|bitcoin|nexi|credit card|cvv|skimmer|wordpress|scylladb|catdv|movable type|"
+    r"vodafone|cellphone|rogers|kali linux|dora\b|banca d['’]italia|windows smb|rdma|leak site|"
+    r"bollette|lega:|sustainability tracker|esg\b|earnings|quarterly"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OT_SECURITY_ACTION = re.compile(
+    r"\b("
+    r"cyber|security|sicurezza informatica|vulnerabilit|cve-\d{4}-|zero-day|0-day|cvss|"
+    r"ransomware|malware|backdoor|breach|violazione|attacco|attacchi|hacker|attackers?|"
+    r"missing authentication|unauthenticated|authentication bypass|flaw|rce|remote code|"
+    r"icsa-|icsma-|advisory|patch|exploit|upgrade to|update to|botnet|spoofing|wiper"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CYBER_GENERAL_KEEP = re.compile(
+    r"\b("
+    r"cyber|security|sicurezza informatica|vulnerabilit|cve-\d{4}-|zero-day|0-day|cvss|"
+    r"ransomware|malware|backdoor|phishing|skimmer|breach|violazione|attacco|attacchi|hacker|attackers?|"
+    r"cisa|kev\b|csirt|acn\b|dora\b|nis2|cra\b|patch|exploit|botnet|ddos|firewall|vpn|rce|spoofing|flaw|fraud"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CYBER_GENERAL_REJECT = re.compile(
+    r"("
+    r"\bkali linux.*released with\b|\bbest vpn\b|\bantivirus review\b|"
+    r"help\s*&\s*tech support|help and support|removal help|\bbsod\b|blue screen of death|"
+    r"to my laptop|on my laptop|general security$|newsletter round\b|avast antivirus"
+    r")",
     re.IGNORECASE,
 )
 
@@ -167,7 +209,7 @@ def _passes_filters(item: dict[str, Any]) -> bool:
         return False
     if _REJECT_SPONSORED.search(combined) or _REJECT_RUMOR.search(title) or _REJECT_CLICKBAIT_FLUFF.search(title):
         return False
-    if "help.openai.com" in url or "community.openai.com" in url:
+    if "help.openai.com" in url or "community.openai.com" in url or "/forums/" in url:
         return False
 
     tfilter = item.get("topic_filter")
@@ -175,8 +217,15 @@ def _passes_filters(item: dict[str, Any]) -> bool:
     if tfilter == "tech":
         if _TECH_REJECT.search(title) or not _TECH_KEEP.search(scope):
             return False
-    elif tfilter == "ot_security":
-        if not _OT_KEEP.search(scope):
+    elif tfilter == "ot_strict":
+        # Strict OT/ICS gate: reject non-OT IT/consumer/celebrity items and require genuine OT/ICS terms in title or full context.
+        if _OT_STRICT_REJECT.search(title) or not _OT_STRICT_KEEP.search(title if item.get("is_gnews") else combined):
+            return False
+        # For broad queries, also ensure it is a cybersecurity/incident/vulnerability story (not an ESG/earnings blurb).
+        if item.get("is_gnews") and not _OT_SECURITY_ACTION.search(title):
+            return False
+    elif tfilter == "cyber_general":
+        if _CYBER_GENERAL_REJECT.search(title) or not _CYBER_GENERAL_KEEP.search(scope):
             return False
     elif tfilter == "ai":
         if _AI_REJECT.search(title) or not _AI_KEEP.search(title):
@@ -206,6 +255,10 @@ def _stemmed_tokens(title: str) -> set[str]:
     return {w[:5] for w in words if w not in _STOPWORDS}
 
 
+_INCIDENT_ANCHORS = {"a2a", "nexi", "xona", "orlan", "roger", "coinb", "admin", "scyll"}
+_INCIDENT_ACTIONS = {"attac", "breac", "hack", "hacke", "cyber", "vulne", "explo", "outag", "flaw", "theft", "stole", "furto"}
+
+
 def _are_duplicates(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if _canonical_url(a["url"]) == _canonical_url(b["url"]):
         return True
@@ -218,10 +271,15 @@ def _are_duplicates(a: dict[str, Any], b: dict[str, Any]) -> bool:
     tb = _stemmed_tokens(b["title"])
     if not ta or not tb:
         return False
-    inter = len(ta & tb)
+    inter_set = ta & tb
+    inter = len(inter_set)
     jaccard = inter / len(ta | tb)
     contain = inter / min(len(ta), len(tb))
     if inter >= 4 or jaccard >= 0.32 or (inter >= 3 and contain >= 0.50):
+        return True
+
+    # Catch cross-language or differently worded coverage of the same cyber incident (e.g., Nexi, A2A, Orlando Health, Coinbase).
+    if (inter_set & _INCIDENT_ANCHORS) and ((ta & _INCIDENT_ACTIONS) and (tb & _INCIDENT_ACTIONS)):
         return True
 
     if a.get("source_name") == b.get("source_name") and inter >= 2:
@@ -251,10 +309,29 @@ def _compute_importance(item: dict[str, Any], age_hours: float) -> float:
             score += float(ot["cvss_score"]) * 4.5
         if ot.get("cves"):
             score += 12.0
-        if re.search(r"\b(zero-day|0-day|actively exploited|ransomware|scada|plc|critical infrastructure|grid|energy|unauthenticated|missing authentication|rce|remote code execution|xona)\b", text):
+        if re.search(r"\b(zero-day|0-day|actively exploited|ransomware|scada|plc|critical infrastructure|grid|energy|unauthenticated|missing authentication|rce|remote code execution|xona|a2a|siemens|rockwell|schneider)\b", text):
             score += 18.0
         if re.search(r"\b(csirt|acn|cisa|dragos|claroty)\b", text):
             score += 12.0
+    elif cat == "cybersecurity":
+        ot = item.get("ot") or {}
+        if ot.get("kev"):
+            score += 34.0
+        if ot.get("cvss_score") is not None:
+            score += float(ot["cvss_score"]) * 4.2
+        if ot.get("cves"):
+            score += 14.0
+        if re.search(
+            r"\b(zero-day|0-day|actively exploited|ransomware|supply[- ]chain|rce|remote code execution|"
+            r"unauthenticated|authentication bypass|critical vulnerability|data breach|backdoor|botnet|espionage|apt\d*)\b",
+            text,
+        ):
+            score += 16.0
+        if re.search(
+            r"\b(csirt|acn|cisa|dora|nis2|banca d['’]italia|nexi|microsoft|linux|cisco|fortinet|ivanti|vmware|chrome|apple)\b",
+            text,
+        ):
+            score += 10.0
     elif cat == "informatica":
         if re.search(r"\b(zero-day|security|vulnerability|linux|kernel|apple|microsoft|google|nvidia|amd|intel|antitrust|regulation|outage|quantum|chip|open[- ]source)\b", text):
             score += 16.0
@@ -581,7 +658,7 @@ def _build_grounded_summary_it(item: dict[str, Any], title_it: str, desc_it: str
     if sents and sents.lower().strip(". ") != title_it.lower().strip(". "):
         parts.append(sents)
 
-    if cat == "ot_ics" and ot:
+    if cat in ("ot_ics", "cybersecurity") and ot:
         v_str = ", ".join(ot.get("vendors") or [])
         p_str = ", ".join(ot.get("products") or [])
         c_str = ", ".join(ot.get("cves") or [])
@@ -613,7 +690,7 @@ def _build_grounded_why_it_matters(item: dict[str, Any], title_it: str, summary_
     if cat == "ot_ics":
         if ot.get("kev"):
             score_txt = f" (CVSS {ot['cvss_score']:.1f})" if ot.get("cvss_score") is not None else ""
-            target = ", ".join(ot.get("vendors") or []) or "i sistemi coinvolti"
+            target = ", ".join(ot.get("vendors") or []) or "i sistemi OT/ICS coinvolti"
             return (
                 f"Inserita nel catalogo CISA KEV come sfruttata attivamente{score_txt}: "
                 f"priorità alta di verifica e patching su {target}."
@@ -625,16 +702,42 @@ def _build_grounded_why_it_matters(item: dict[str, Any], title_it: str, summary_
             )
             target = ", ".join(ot.get("vendors") or []) or "sistemi OT/ICS"
             return (
-                f"Criticità di gravità {sev_it} (CVSS {sc:.1f}) su {target}: "
-                "richiede controllo immediato dell'esposizione e delle mitigazioni ufficiali."
+                f"Criticità OT/ICS di gravità {sev_it} (CVSS {sc:.1f}) su {target}: "
+                "richiede verifica dell'esposizione di rete e applicazione delle mitigazioni ufficiali."
+            )
+        if re.search(r"\b(a2a|enel|terna|snam|energia|elettric|utility|acqua|idric|grid|pipeline|raffineria|infrastruttur)\b", text):
+            return "Riguarda direttamente operatori energetici o infrastrutture critiche, dove incidenti informatici possono avere impatti operativi sui servizi essenziali."
+        if re.search(r"\b(xona|gateway|scada|plc|hmi|rtu|siemens|rockwell|schneider|honeywell|abb|modbus|bacnet|accesso remoto)\b", text):
+            return "Coinvolge componenti di controllo industriale o gateway di accesso OT: una compromissione può esporre direttamente gli impianti produttivi."
+        return "Segnalazione tecnica dedicata alla sicurezza di sistemi OT/ICS, impianti industriali e infrastrutture critiche."
+
+    if cat == "cybersecurity":
+        if ot.get("kev"):
+            score_txt = f" (CVSS {ot['cvss_score']:.1f})" if ot.get("cvss_score") is not None else ""
+            target = ", ".join(ot.get("vendors") or []) or "i sistemi coinvolti"
+            return (
+                f"Inserita nel catalogo CISA KEV come sfruttata attivamente{score_txt}: "
+                f"priorità alta di verifica e patching su {target}."
+            )
+        if ot.get("cvss_score") is not None:
+            sc = float(ot["cvss_score"])
+            sev_it = {"CRITICAL": "critica", "HIGH": "alta", "MEDIUM": "media", "LOW": "bassa"}.get(
+                (ot.get("cvss_severity") or "").upper(), "rilevante"
+            )
+            target = ", ".join(ot.get("vendors") or []) or "sistemi IT coinvolti"
+            return (
+                f"Vulnerabilità di gravità {sev_it} (CVSS {sc:.1f}) su {target}: "
+                "richiede controllo dell'esposizione e aggiornamento tempestivo dei sistemi."
             )
         if re.search(r"\b(csirt|acn|dora|nis2|cra|cyber resilience|banca d['’]italia)\b", text):
             return "Impatta direttamente obblighi di notifica, conformità NIS2/DORA e gestione incidenti per aziende in Italia e UE."
-        if re.search(r"\b(router|kvm|firmware|autenticazione|access|xona|gateway)\b", text):
-            return "Falle di autenticazione o firmware su gateway e dispositivi di accesso remoto aprono vettori diretti verso reti interne."
-        if re.search(r"\b(cloud|database|codice sorgente|scylladb|ci/cd)\b", text):
-            return "La compromissione di ambienti CI/CD o database cloud aumenta il rischio di attacchi supply-chain verso i clienti."
-        return "Segnalazione di sicurezza rilevante per la protezione di infrastrutture critiche, reti industriali o sistemi aziendali."
+        if re.search(r"\b(skimmer|carte|pagament|nexi|phishing|frodi|credenziali|account|estensione|browser|chrome)\b", text):
+            return "Espone utenti e aziende a furto di credenziali, dati di pagamento o compromissione di account su larga scala."
+        if re.search(r"\b(ransomware|estorsion|data breach|esfiltrazione|furto dati|attacco)\b", text):
+            return "Segnala campagne ransomware o violazioni dati attive con impatto diretto sulla continuità operativa e sulla riservatezza aziendale."
+        if re.search(r"\b(cloud|database|codice sorgente|scylladb|ci/cd|supply[- ]chain|npm|github|docker|kubernetes)\b", text):
+            return "La compromissione di ambienti cloud, database o pipeline software aumenta il rischio di attacchi supply-chain verso organizzazioni e clienti."
+        return "Segnalazione di sicurezza informatica rilevante per la protezione di reti IT, software aziendali e servizi digitali."
 
     if cat == "ia":
         if re.search(r"\b(editori|traffico|copyright|diritto d['’]autore)\b", text):
@@ -714,7 +817,7 @@ def _enhance_with_gemini_if_configured(curated_by_cat: dict[str, list[dict[str, 
         "con: idx (intero), title_it (titolo chiaro e naturale in italiano, senza clickbait), "
         "summary_it (riassunto fedele di 2-3 frasi in italiano), why_it_matters (1 frase concisa su perché è importante), "
         "key_points (array di 3-4 punti chiave sintetici in italiano basati SOLO sul testo fornito), "
-        "mitigations_it (solo per ot_ics se ci sono mitigazioni nel testo/campo ot, altrimenti null). "
+        "mitigations_it (solo per ot_ics o cybersecurity se ci sono mitigazioni nel testo/campo ot, altrimenti null). "
         "REGOLA ASSOLUTA: usa SOLO fatti realmente presenti nei dati forniti. NON inventare dettagli, numeri, CVE, prodotti o link. "
         "Rispondi ESCLUSIVAMENTE con un array JSON valido.\n\n"
         + json.dumps(compact_input, ensure_ascii=False)
@@ -889,10 +992,10 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
         elif item.get("from_cache_fallback"):
             fallback_reserve_by_cat[cat].append(item)
 
-    ot_candidates = candidates_by_cat["ot_ics"]
+    sec_candidates = candidates_by_cat["ot_ics"] + candidates_by_cat["cybersecurity"]
     with ThreadPoolExecutor(max_workers=6) as pool:
-        ot_metas = list(pool.map(lambda it: extract_and_enrich_ot(it, store), ot_candidates))
-    for item, meta in zip(ot_candidates, ot_metas):
+        sec_metas = list(pool.map(lambda it: extract_and_enrich_ot(it, store), sec_candidates))
+    for item, meta in zip(sec_candidates, sec_metas):
         item["ot"] = meta
 
     selected_by_cat: dict[str, list[dict[str, Any]]] = {}
@@ -900,7 +1003,7 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
     used_global_urls: set[str] = set()
     used_global_items: list[dict[str, Any]] = []
 
-    for cat_id in ["ot_ics", "ia", "xbox", "finanza", "informatica", "attualita"]:
+    for cat_id in ["ot_ics", "cybersecurity", "ia", "xbox", "finanza", "informatica", "attualita"]:
         pool_items = candidates_by_cat[cat_id] or fallback_reserve_by_cat[cat_id]
         pool_items.sort(
             key=lambda x: (
@@ -919,7 +1022,7 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
             dup_target = next((e for e in deduped if _are_duplicates(e, item)), None)
             if dup_target is not None:
                 dup_target["corroboration_count"] = int(dup_target.get("corroboration_count", 1)) + 1
-                if cat_id == "ot_ics" and item.get("ot") and not dup_target.get("ot"):
+                if cat_id in ("ot_ics", "cybersecurity") and item.get("ot") and not dup_target.get("ot"):
                     dup_target["ot"] = item["ot"]
             else:
                 item["corroboration_count"] = 1
@@ -951,18 +1054,19 @@ def build_briefing(store: EncryptedStateStore) -> dict[str, Any]:
         selected_by_cat[cat_id] = chosen
         window_by_cat[cat_id] = FALLBACK_WINDOW_HOURS if extended else PRIMARY_WINDOW_HOURS
 
-    # Deep-fetch multi-paragraph content & real OT CVEs for the ~29 selected items only.
+    # Deep-fetch multi-paragraph content & real CVEs for the ~32 selected items only.
     flat_selected = [it for items in selected_by_cat.values() for it in items]
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(enrich_direct_article_page, flat_selected))
 
-    if selected_by_cat.get("ot_ics"):
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            enriched_ot = list(pool.map(lambda it: extract_and_enrich_ot(it, store), selected_by_cat["ot_ics"]))
-        for it, meta in zip(selected_by_cat["ot_ics"], enriched_ot):
-            it["ot"] = meta
-            it["importance_score"] = _compute_importance(it, it.get("age_hours", 72.0))
-        selected_by_cat["ot_ics"].sort(key=lambda x: (-x["importance_score"], x["age_hours"]))
+    for sec_cat in ("ot_ics", "cybersecurity"):
+        if selected_by_cat.get(sec_cat):
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                enriched_ot = list(pool.map(lambda it: extract_and_enrich_ot(it, store), selected_by_cat[sec_cat]))
+            for it, meta in zip(selected_by_cat[sec_cat], enriched_ot):
+                it["ot"] = meta
+                it["importance_score"] = _compute_importance(it, it.get("age_hours", 72.0))
+            selected_by_cat[sec_cat].sort(key=lambda x: (-x["importance_score"], x["age_hours"]))
 
     curated_by_cat: dict[str, list[dict[str, Any]]] = {}
     with ThreadPoolExecutor(max_workers=6) as pool:
